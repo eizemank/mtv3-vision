@@ -72,7 +72,20 @@ if(NOT RASPBERRY_CM5 AND NOT MTV3_BOARD AND NOT HOST_WEB_UI)
         ${CMAKE_SOURCE_DIR}/src/transport/transport_manager.cpp
         ${CMAKE_SOURCE_DIR}/src/transport/udp_metadata_transport.cpp
         ${CMAKE_SOURCE_DIR}/src/transport/usb_stream_transport.cpp
-        ${CMAKE_SOURCE_DIR}/src/transport/websocket_metadata_transport.cpp)
+        ${CMAKE_SOURCE_DIR}/src/transport/websocket_metadata_transport.cpp
+        ${CMAKE_SOURCE_DIR}/src/training/dataset_store.cpp
+        ${CMAKE_SOURCE_DIR}/src/training/http_client.cpp
+        ${CMAKE_SOURCE_DIR}/src/training/training_service.cpp)
+else()
+    # Режим обучения: web/training.html встраивается в бинарник как строка
+    file(READ ${CMAKE_SOURCE_DIR}/web/training.html SEESHARP_TRAINING_HTML)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${CMAKE_SOURCE_DIR}/web/training.html)
+    file(WRITE ${CMAKE_BINARY_DIR}/generated/training_page.inc.new
+        "static const char kTrainingPage[] = R\"SSHTML(${SEESHARP_TRAINING_HTML})SSHTML\";
+")
+    configure_file(${CMAKE_BINARY_DIR}/generated/training_page.inc.new
+        ${CMAKE_BINARY_DIR}/generated/training_page.inc COPYONLY)
 endif()
 
 add_executable(mainCV ${SRC_FILES})
@@ -115,6 +128,13 @@ if(HOST_WEB_UI)
 endif()
 if(HOST_CAMERA_SOURCE)
     target_compile_definitions(mainCV PRIVATE HOST_CAMERA_SOURCE)
+endif()
+
+if(RASPBERRY_CM5 OR MTV3_BOARD OR HOST_WEB_UI)
+    target_include_directories(mainCV PRIVATE ${CMAKE_BINARY_DIR}/generated)
+    # скрипт обучения на плате/хосте (training.trainer_script, рядом с config.json)
+    configure_file(${CMAKE_SOURCE_DIR}/../../common/nn/train_dataset.py
+        ${CMAKE_BINARY_DIR}/train_dataset.py COPYONLY)
 endif()
 
 # Конфиг можно переопределить абсолютным путём через -DSEESHARP_CONFIG_FILE=...

@@ -499,7 +499,11 @@
       "base_model": "yolo11n.pt",
       "epochs": 50,
       "image_size": 640,
-      "output_onnx": "custom_yolo.onnx"
+      "output_onnx": "custom_yolo.onnx",
+      "datasets_root": "datasets",
+      "python": "python3",
+      "trainer_script": "train_dataset.py",
+      "server_url": ""
     },
     "transports": {
       "udp_metadata": {

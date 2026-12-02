@@ -41,6 +41,14 @@ inline nlohmann::json serializeVisionFrameJson(const VisionFrame& frame,
                     {"class_name", "class_" + std::to_string(object.id)},
                     {"confidence", std::clamp(object.confidence, 0.0, 1.0)},
                     {"bbox", normalizedBox}, {"timestamp_ms", frame.timestampMs}});
+                if (!object.points.empty())
+                {
+                    // модель сегментации: контур маски, доли кадра
+                    nlohmann::json contour = nlohmann::json::array();
+                    for (const cv::Point2f& point : object.points)
+                        contour.push_back({point.x / width, point.y / height});
+                    detections.back()["contour"] = std::move(contour);
+                }
                 break;
             case ProcessingType::ArucoDetection:
             {

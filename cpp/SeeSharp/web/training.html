@@ -1,0 +1,590 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SeeSharp Train</title>
+<style>
+:root{--bg:#f6f6f9;--card:#fff;--line:#e4e4ec;--text:#1c1b29;--mute:#6f6e80;--acc:#6d28d9;--acc2:#8b5cf6;--accbg:#f1eafe;--ok:#0f9d6c;--warn:#c2740a;--bad:#d43a3a}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text)}
+a{color:var(--acc);text-decoration:none}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;margin:0 0 10px}h3{font-size:13px;margin:0 0 8px;color:var(--mute);text-transform:uppercase;letter-spacing:.04em}
+.sub{color:var(--mute);margin:0 0 18px}
+.top{height:52px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:14px;padding:0 18px;position:sticky;top:0;z-index:5}
+.logo{font-weight:700;font-size:16px;color:var(--text);display:flex;align-items:center;gap:8px}
+.logo b{display:inline-grid;place-items:center;width:26px;height:26px;border-radius:7px;background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff;font-size:14px}
+.crumb{color:var(--mute)}.grow{flex:1}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;font-size:12px;background:#eee;color:#444;white-space:nowrap}
+.chip.rec{background:#fde8e8;color:var(--bad)}.chip.run{background:var(--accbg);color:var(--acc)}.chip.ok{background:#e2f6ee;color:var(--ok)}.chip.bad{background:#fde8e8;color:var(--bad)}.chip.warn{background:#fdf1dc;color:var(--warn)}
+.dot{width:8px;height:8px;border-radius:50%;background:currentColor;animation:pulse 1.2s infinite}
+@keyframes pulse{50%{opacity:.3}}
+.layout{display:flex;min-height:calc(100vh - 52px)}
+nav{width:232px;flex:none;background:#fff;border-right:1px solid var(--line);padding:16px 10px;display:flex;flex-direction:column;gap:2px}
+nav .pname{font-weight:700;padding:4px 10px 12px;font-size:15px;word-break:break-word}
+nav a{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;color:var(--text)}
+nav a:hover{background:var(--bg)}nav a.on{background:var(--accbg);color:var(--acc);font-weight:600}
+nav a .n{margin-left:auto;font-size:12px;color:var(--mute);font-weight:400}
+nav a .ic{width:18px;text-align:center}
+nav .foot{margin-top:auto;padding:10px;color:var(--mute);font-size:12px}
+main{flex:1;padding:24px 28px;min-width:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+.grid{display:grid;gap:14px}.g2{grid-template-columns:minmax(0,1.6fr) minmax(280px,1fr)}.g2e{grid-template-columns:1fr 1fr}
+.cards{grid-template-columns:repeat(auto-fill,minmax(230px,1fr))}
+.pcard{cursor:pointer;padding:0;overflow:hidden;transition:box-shadow .15s}.pcard:hover{box-shadow:0 4px 18px #0001}
+.pcard .cover{height:130px;background:#ecebf3 center/cover;display:grid;place-items:center;color:#b3b1c6;font-size:34px}
+.pcard .pb{padding:12px 14px}.pcard .pb b{display:block;font-size:15px}
+.new{display:grid;place-items:center;min-height:200px;border-style:dashed;color:var(--acc);font-weight:600;cursor:pointer}
+button,.btn{font:inherit;border:1px solid var(--line);background:#fff;color:var(--text);padding:7px 14px;border-radius:8px;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+button:hover,.btn:hover{border-color:#c9c8d6}button:disabled{opacity:.5;cursor:not-allowed}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff;font-weight:600}button.pri:hover{background:#5b21b6}
+button.red{color:var(--bad)}button.rec{background:var(--bad);border-color:var(--bad);color:#fff;font-weight:600}
+button.sm{padding:3px 9px;font-size:12px}button.ghost{border-color:transparent;background:none}
+input,select{font:inherit;border:1px solid var(--line);border-radius:8px;padding:7px 10px;background:#fff;color:var(--text);min-width:0}
+input:focus,select:focus{outline:2px solid var(--accbg);border-color:var(--acc2)}
+input[type=checkbox],input[type=radio]{accent-color:var(--acc);width:16px;height:16px;padding:0}
+label.f{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--mute);margin-bottom:10px}label.f>*{font-size:14px;color:var(--text)}
+label.c{display:flex;align-items:center;gap:8px;margin:6px 0}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.row.end{justify-content:flex-end}
+.mt{margin-top:14px}.mute{color:var(--mute)}.small{font-size:12px}
+.thumbs{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+.th{position:relative;border-radius:8px;overflow:hidden;background:#ecebf3;cursor:pointer;border:2px solid transparent;min-height:60px}
+.th:hover{border-color:var(--acc2)}.th.sel{border-color:var(--acc)}
+.th img{display:block;width:100%}
+.th i{position:absolute;border:2px solid;box-sizing:border-box;pointer-events:none}
+.th svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.th .cap{position:absolute;left:0;right:0;bottom:0;padding:2px 6px;font-size:10px;color:#fff;background:linear-gradient(transparent,#000a)}
+.th .tag{position:absolute;top:4px;left:4px;font-size:10px;padding:1px 6px;border-radius:99px;background:#fffd;color:#333}
+.th input{position:absolute;top:4px;right:4px}
+.sw{display:inline-block;width:12px;height:12px;border-radius:3px;flex:none}
+.bar{height:8px;border-radius:99px;background:#ecebf3;overflow:hidden;display:flex}.bar>span{display:block;height:100%}
+.split{display:flex;height:22px;border-radius:6px;overflow:hidden;font-size:11px;color:#fff;font-weight:600}
+.split span{display:grid;place-items:center;min-width:18px}
+.kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px}
+.kv div{background:var(--bg);border-radius:10px;padding:10px 12px}.kv b{display:block;font-size:20px}.kv span{font-size:12px;color:var(--mute)}
+table{width:100%;border-collapse:collapse}td,th{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left;font-size:13px}th{color:var(--mute);font-weight:500}
+tr.pick{cursor:pointer}tr.pick:hover{background:var(--bg)}tr.on{background:var(--accbg)}
+pre.log{background:#16151f;color:#cfe7cf;border-radius:10px;padding:10px 12px;max-height:240px;overflow:auto;font:12px/1.4 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+canvas.chart{width:100%;height:190px;display:block}
+.stream{width:100%;border-radius:10px;background:#16151f;display:block;min-height:200px}
+.empty{padding:36px;text-align:center;color:var(--mute)}
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1c1b29;color:#fff;padding:10px 18px;border-radius:10px;z-index:50;max-width:80vw}
+#toast.err{background:var(--bad)}
+#modal{position:fixed;inset:0;background:#0006;display:grid;place-items:center;z-index:40}
+#modal .card{width:min(460px,92vw)}
+#editor{position:fixed;inset:0;background:#111018;z-index:30;display:flex;flex-direction:column;color:#eee}
+#editor .ebar{height:48px;display:flex;align-items:center;gap:10px;padding:0 12px;background:#1c1b29;flex:none}
+#editor button{background:#2a2938;border-color:#3a3950;color:#eee}#editor button:hover{border-color:#77759a}
+#editor button.on{background:var(--acc);border-color:var(--acc2)}#editor button.pri{background:var(--acc)}
+#editor .ebody{flex:1;display:flex;min-height:0}
+#editor .tools{width:54px;flex:none;background:#1c1b29;display:flex;flex-direction:column;gap:6px;padding:8px;align-items:center}
+#editor .tools button{width:38px;height:38px;justify-content:center;padding:0;font-size:16px}
+#stage{flex:1;display:grid;place-items:center;min-width:0;min-height:0;overflow:hidden;padding:10px}
+#stage canvas{touch-action:none;box-shadow:0 0 0 1px #333}
+#editor aside{width:250px;flex:none;background:#1c1b29;padding:12px;overflow:auto}
+#editor aside h3{color:#9a98b5}
+#editor input{background:#2a2938;border-color:#3a3950;color:#eee}
+.cls{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+.cls:hover{background:#2a2938}.cls.on{border-color:var(--acc2);background:#2a2938}
+.cls kbd{margin-left:auto;font:11px ui-monospace,monospace;color:#9a98b5;border:1px solid #3a3950;border-radius:4px;padding:0 5px}
+.keys{color:#9a98b5;font-size:12px;line-height:1.8}.keys kbd{border:1px solid #3a3950;border-radius:4px;padding:0 5px;font:11px ui-monospace,monospace;color:#ddd}
+@media(max-width:900px){.g2,.g2e{grid-template-columns:1fr}nav{width:64px}nav a span.t,nav .pname,nav .foot,nav a .n{display:none}#editor aside{width:190px}}
+</style></head><body>
+<div class="top"><a class="logo" href="#/"><b>S</b>SeeSharp Train</a><span class="crumb" id="crumb"></span><span class="grow"></span>
+<span id="chips" class="row"></span>
+<button class="sm ghost" data-act="lang" id="langBtn">EN</button>
+<a class="btn sm" href="/" id="backLink"></a></div>
+<div class="layout"><nav id="side" hidden></nav><main id="main"></main></div>
+<div id="editor" hidden>
+ <div class="ebar"><button data-act="edClose" id="edBack"></button><b id="edName"></b><span class="mute" id="edPos"></span><span id="edState"></span>
+  <span class="grow"></span><span class="mute small" id="edSaved"></span>
+  <button data-act="edNull" id="edNull"></button><button data-act="edDelete" class="red" id="edDel"></button>
+  <button data-act="edPrev">←</button><button data-act="edNext" class="pri" id="edNextBtn"></button></div>
+ <div class="ebody"><div class="tools">
+   <button data-act="edTool" data-tool="box" id="toolBox" title="B">▭</button>
+   <button data-act="edTool" data-tool="line" id="toolLine" title="L">⌇</button>
+   <button data-act="edTool" data-tool="select" id="toolSelect" title="V">⤧</button>
+   <button data-act="edUndo" title="Ctrl+Z">↶</button>
+   <button data-act="edRepeat" title="R">⧉</button>
+   <button data-act="edRemove" title="Del">✕</button></div>
+  <div id="stage"><canvas id="cv"></canvas></div>
+  <aside id="edSide"></aside></div>
+</div>
+<div id="modal" hidden></div><div id="toast" hidden></div>
+<script>
+'use strict';
+const $=s=>document.querySelector(s);
+const S={info:{},lang:'ru',projects:[],project:null,images:[],status:{recording:{},job:null},route:{},job:null,jobId:null,filter:{state:'all',cls:'',batch:''},picked:new Set(),limit:60,server:null};
+const L=(ru,en)=>S.lang==='ru'?ru:en;
+const h=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pid=()=>S.route.project;
+const imgUrl=n=>`/train/api/projects/${pid()}/images/${n}`;
+const clsColor=c=>(S.project&&S.project.classes[c]||{}).color||'#888';
+const clsName=c=>(S.project&&S.project.classes[c]||{}).name||('#'+c);
+const fmtDate=t=>t?new Date(t*1000).toLocaleString(S.lang==='ru'?'ru-RU':'en-GB',{dateStyle:'short',timeStyle:'short'}):'';
+const pct=v=>v==null?'—':(v*100).toFixed(1)+'%';
+const token=()=>localStorage.getItem('trainToken')||'';
+
+async function api(path,body){
+  const options=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};
+  if(token())options.headers={...(options.headers||{}),'X-Train-Token':token()};
+  const response=await fetch('/train/api/'+path,options);
+  let data;try{data=await response.json();}catch(e){throw new Error('HTTP '+response.status);}
+  if(!response.ok)throw new Error(data.error||('HTTP '+response.status));
+  return data;
+}
+let toastTimer;
+function toast(text,isError){const t=$('#toast');t.textContent=text;t.className=isError?'err':'';t.hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.hidden=true,isError?6000:2500);}
+const fail=e=>toast(e.message||String(e),true);
+
+/* ---------- маршруты ---------- */
+const TABS=[['upload','⏺',()=>L('Запись видео','Record')],['annotate','✎',()=>L('Разметка','Annotate')],['dataset','▦',()=>L('Датасет','Dataset')],['versions','⧉',()=>L('Версии','Versions')],['train','⚡',()=>L('Обучение','Train')],['deploy','⬇',()=>L('Модели','Models')]];
+function parseRoute(){const p=location.hash.replace(/^#\/?/,'').split('/');return p[0]==='p'&&p[1]?{project:p[1],tab:p[2]||'upload',image:p[3]}:{};}
+async function navigate(){
+  const previous=S.route;S.route=parseRoute();
+  document.querySelectorAll('img.stream').forEach(i=>i.src='');
+  try{
+    if(!S.route.project){S.project=null;S.projects=await api('projects');}
+    else if(!S.project||previous.project!==S.route.project){S.project=await api('projects/'+pid());S.images=await api('projects/'+pid()+'/images');S.picked.clear();S.limit=60;S.jobId=null;S.job=null;}
+    else if(S.route.tab!=='annotate'&&S.route.tab!=='dataset')S.project=await api('projects/'+pid());
+  }catch(e){fail(e);if(S.route.project){location.hash='#/';return;}}
+  render();
+  if(S.route.image&&S.project)openEditor(S.route.image);   // прямая ссылка на кадр
+}
+async function reloadProject(withImages){S.project=await api('projects/'+pid());if(withImages)S.images=await api('projects/'+pid()+'/images');}
+
+function render(){
+  $('#backLink').textContent=L('← Детекторы','← Detectors');$('#langBtn').textContent=S.lang==='ru'?'EN':'RU';
+  document.documentElement.lang=S.lang;
+  const side=$('#side');
+  if(!S.project){side.hidden=true;$('#crumb').textContent='';$('#main').innerHTML=viewProjects();renderChips();return;}
+  $('#crumb').textContent='/ '+S.project.name;
+  const counts={annotate:S.images.filter(i=>!i.annotated).length,dataset:S.images.length,versions:S.project.versions.length,deploy:S.project.jobs.filter(j=>j.state==='done').length};
+  side.hidden=false;
+  side.innerHTML=`<div class="pname">${h(S.project.name)}</div>`+TABS.map(([id,icon,name])=>`<a href="#/p/${pid()}/${id}" class="${S.route.tab===id?'on':''}"><span class="ic">${icon}</span><span class="t">${name()}</span>${counts[id]!==undefined?`<span class="n">${counts[id]}</span>`:''}</a>`).join('')+
+    `<div class="foot">${L('Свободно на диске','Free disk space')}: ${S.info.free_mb||0} MB<br>${h(S.info.board||'')}</div>`;
+  const view={upload:viewUpload,annotate:viewAnnotate,dataset:viewDataset,versions:viewVersions,train:viewTrain,deploy:viewDeploy}[S.route.tab]||viewUpload;
+  $('#main').innerHTML=view();
+  if(S.route.tab==='upload')renderRecord();
+  if(S.route.tab==='train'){updateTrainForm();refreshJob(true);}
+  renderChips();
+}
+function renderChips(){
+  const r=S.status.recording||{},j=S.status.job;let html='';
+  if(r.active)html+=`<span class="chip rec"><span class="dot"></span>${L('Запись','REC')} ${r.saved}/${r.max_frames}</span>`;
+  if(j)html+=`<a class="chip run" href="#/p/${h(j.project)}/train"><span class="dot"></span>${L('Обучение','Training')} ${h(j.project)}/${h(j.id)}</a>`;
+  $('#chips').innerHTML=html;
+}
+
+/* ---------- проекты ---------- */
+function viewProjects(){
+  return `<h1>${L('Проекты','Projects')}</h1><p class="sub">${L('Запишите видеопоток камеры, разметьте кадры, соберите датасет и обучите детектор объектов.','Record the camera stream, annotate frames, build a dataset and train an object detector.')}</p>
+  <div class="grid cards"><div class="card new" data-act="newProject">＋ ${L('Новый проект','New project')}</div>`+
+  S.projects.map(p=>`<div class="card pcard" data-act="openProject" data-id="${h(p.id)}">
+    <div class="cover" ${p.cover?`style="background-image:url(/train/api/projects/${h(p.id)}/images/${h(p.cover)})"`:''}>${p.cover?'':'▦'}</div>
+    <div class="pb"><b>${h(p.name)}</b><span class="mute small">${p.images} ${L('кадров','images')} · ${p.annotated} ${L('размечено','annotated')} · ${p.classes.length} ${L('классов','classes')} · ${p.versions} ${L('версий','versions')}</span></div></div>`).join('')+`</div>`;
+}
+function modal(html){const m=$('#modal');m.innerHTML=`<div class="card">${html}</div>`;m.hidden=false;const first=m.querySelector('input');if(first)first.focus();}
+function closeModal(){$('#modal').hidden=true;}
+
+/* ---------- запись ---------- */
+function viewUpload(){
+  return `<h1>${L('Запись видеопотока','Record video stream')}</h1><p class="sub">${L('Кадры входного видео сохраняются в проект с выбранной частотой. Двигайте объект и камеру, меняйте фон и освещение — датасет получится разнообразнее.','Frames of the input video are saved to the project at the chosen rate. Move the object and the camera, vary background and lighting for a more diverse dataset.')}</p>
+  <div class="grid g2"><div class="card"><img class="stream" src="/source.mjpg?t=${Date.now()}" alt=""></div>
+  <div class="card" id="recPanel"></div></div>`;
+}
+function renderRecord(){
+  const panel=$('#recPanel');if(!panel)return;
+  const r=S.status.recording||{},mine=r.project===pid(),active=r.active&&mine,busy=r.active&&!mine;
+  const fps=panel.querySelector('#recFps')?panel.querySelector('#recFps').value:'2',max=panel.querySelector('#recMax')?panel.querySelector('#recMax').value:'300';
+  panel.innerHTML=`<h2>${L('Запись','Recording')}</h2>
+  <label class="f">${L('Частота сохранения кадров','Frame sampling rate')}<select id="recFps" ${active?'disabled':''}>${[['0.5',L('1 кадр в 2 с','1 frame / 2 s')],['1',L('1 кадр/с','1 fps')],['2',L('2 кадра/с','2 fps')],['5',L('5 кадров/с','5 fps')],['10',L('10 кадров/с','10 fps')]].map(([v,t])=>`<option value="${v}" ${v===fps?'selected':''}>${t}</option>`).join('')}</select></label>
+  <label class="f">${L('Остановить после, кадров','Stop after, frames')}<input id="recMax" type="number" min="1" max="20000" value="${h(max)}" ${active?'disabled':''}></label>
+  <div class="row">${active?`<button class="rec" data-act="recStop">■ ${L('Остановить','Stop')}</button>`:`<button class="rec" data-act="recStart" ${busy?'disabled':''}>⏺ ${L('Начать запись','Start recording')}</button><button data-act="recSnap" ${busy?'disabled':''}>◉ ${L('Один кадр','Single frame')}</button>`}</div>
+  ${mine&&(r.active||r.saved)?`<div class="mt"><div class="row"><b>${r.saved}</b><span class="mute">/ ${r.max_frames} ${L('кадров, серия','frames, batch')} ${h(r.batch)}</span></div><div class="bar mt"><span style="width:${Math.min(100,100*r.saved/Math.max(1,r.max_frames))}%;background:var(--bad)"></span></div></div>`:''}
+  ${mine&&r.message?`<p class="chip bad mt">${h(r.message)}</p>`:''}
+  ${busy?`<p class="chip warn mt">${L('Идёт запись в проект','Recording into project')} ${h(r.project)}</p>`:''}
+  <div class="kv mt"><div><b>${S.images.length}</b><span>${L('кадров в проекте','images in project')}</span></div><div><b>${S.images.filter(i=>!i.annotated).length}</b><span>${L('не размечено','unannotated')}</span></div></div>
+  ${S.images.length&&!active?`<div class="row mt"><a class="btn" href="#/p/${pid()}/annotate">${L('Перейти к разметке →','Go to annotation →')}</a></div>`:''}`;
+}
+
+/* ---------- миниатюры ---------- */
+function shapeSvg(b){   // мультилиния на миниатюре
+  const points=[],closed=b[5]==='P',color=clsColor(b[0]);for(let i=6;i+1<b.length;i+=2)points.push(b[i]+','+b[i+1]);
+  return `<svg viewBox="0 0 1 1" preserveAspectRatio="none"><${closed?'polygon':'polyline'} points="${points.join(' ')}" fill="${closed?color+'33':'none'}" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>`;
+}
+function thumb(image,pickable){
+  const boxes=image.boxes.map(b=>b.length>5?shapeSvg(b):`<i style="left:${(b[1]-b[3]/2)*100}%;top:${(b[2]-b[4]/2)*100}%;width:${b[3]*100}%;height:${b[4]*100}%;border-color:${clsColor(b[0])}"></i>`).join('');
+  const tag=image.annotated?(image.boxes.length?'':`<span class="tag">${L('нет объектов','null')}</span>`):'';
+  return `<div class="th ${S.picked.has(image.name)?'sel':''}" data-act="openImage" data-name="${image.name}"><img loading="lazy" src="${imgUrl(image.name)}" alt="">${boxes}${tag}<span class="cap">${image.name}</span>${pickable?`<input type="checkbox" data-act="pick" data-name="${image.name}" ${S.picked.has(image.name)?'checked':''}>`:''}</div>`;
+}
+function thumbGrid(list,pickable){
+  if(!list.length)return `<div class="empty">${L('Нет кадров','No images')}</div>`;
+  return `<div class="thumbs">${list.slice(0,S.limit).map(i=>thumb(i,pickable)).join('')}</div>`+(list.length>S.limit?`<div class="row mt"><button data-act="more">${L('Показать ещё','Show more')} (${list.length-S.limit})</button></div>`:'');
+}
+
+/* ---------- разметка ---------- */
+function viewAnnotate(){
+  const todo=S.images.filter(i=>!i.annotated),done=S.images.filter(i=>i.annotated);
+  if(!S.images.length)return `<h1>${L('Разметка','Annotate')}</h1><div class="card empty">${L('В проекте пока нет кадров.','No images in the project yet.')} <a href="#/p/${pid()}/upload">${L('Записать видео','Record video')}</a></div>`;
+  return `<div class="row"><div><h1>${L('Разметка','Annotate')}</h1><p class="sub">${L('Обведите каждый объект рамкой и назначьте класс. Кадры без объектов отметьте «Нет объектов».','Draw a box around every object and assign a class. Mark frames without objects as "Null".')}</p></div><span class="grow"></span>
+   <button class="pri" data-act="startAnnotate" ${todo.length?'':'disabled'}>✎ ${L('Начать разметку','Start annotating')}</button></div>
+  <div class="bar"><span style="width:${100*done.length/S.images.length}%;background:var(--ok)"></span></div><p class="small mute">${done.length} / ${S.images.length} ${L('размечено','annotated')}</p>
+  <div class="grid g2e mt"><div class="card"><h3>${L('Не размечено','Unannotated')} · ${todo.length}</h3>${thumbGrid(todo)}</div>
+  <div class="card"><h3>${L('Размечено','Annotated')} · ${done.length}</h3>${thumbGrid(done)}</div></div>`;
+}
+
+/* ---------- датасет ---------- */
+function filtered(){
+  const f=S.filter;
+  return S.images.filter(i=>(f.state==='all'||(f.state==='annotated'&&i.annotated)||(f.state==='todo'&&!i.annotated)||(f.state==='null'&&i.annotated&&!i.boxes.length))&&(!f.batch||i.batch===f.batch)&&(f.cls===''||i.boxes.some(b=>b[0]===Number(f.cls))));
+}
+function viewDataset(){
+  const counts=S.project.classes.map(()=>0);S.images.forEach(i=>i.boxes.forEach(b=>{if(counts[b[0]]!==undefined)counts[b[0]]++;}));
+  const top=Math.max(1,...counts),batches=[...new Set(S.images.map(i=>i.batch))],f=S.filter,list=filtered();
+  const option=(value,text,current)=>`<option value="${h(value)}" ${String(value)===String(current)?'selected':''}>${h(text)}</option>`;
+  return `<h1>${L('Датасет','Dataset')}</h1><p class="sub">${S.images.length} ${L('кадров','images')} · ${S.images.filter(i=>i.annotated).length} ${L('размечено','annotated')} · ${counts.reduce((a,b)=>a+b,0)} ${L('рамок','boxes')}</p>
+  <div class="grid g2"><div class="card">
+   <div class="row" style="margin-bottom:12px"><select data-change="fState">${option('all',L('Все кадры','All images'),f.state)}${option('annotated',L('Размеченные','Annotated'),f.state)}${option('todo',L('Неразмеченные','Unannotated'),f.state)}${option('null',L('Без объектов','Null'),f.state)}</select>
+   <select data-change="fCls">${option('',L('Любой класс','Any class'),f.cls)}${S.project.classes.map((c,i)=>option(i,c.name,f.cls)).join('')}</select>
+   <select data-change="fBatch">${option('',L('Все серии','All batches'),f.batch)}${batches.map(b=>option(b,b,f.batch)).join('')}</select>
+   <span class="grow"></span><span class="mute small">${list.length} ${L('показано','shown')}</span>
+   <button class="sm" data-act="pickAll">${L('Выбрать все','Select all')}</button>
+   <button class="sm red" data-act="deletePicked" ${S.picked.size?'':'disabled'}>${L('Удалить','Delete')} (${S.picked.size})</button></div>
+   ${thumbGrid(list,true)}</div>
+  <div class="card"><h2>${L('Классы','Classes')}</h2>
+   ${S.project.classes.map((c,i)=>`<div class="row" style="margin-bottom:8px"><span class="sw" style="background:${h(c.color)}"></span><b style="min-width:80px">${h(c.name)}</b><span class="grow"><div class="bar"><span style="width:${100*counts[i]/top}%;background:${h(c.color)}"></span></div></span><span class="small mute">${counts[i]}</span>
+     <button class="sm ghost" data-act="renameClass" data-i="${i}" title="${L('Переименовать','Rename')}">✎</button><button class="sm ghost red" data-act="deleteClass" data-i="${i}" title="${L('Удалить','Delete')}">✕</button></div>`).join('')||`<p class="mute">${L('Классов пока нет','No classes yet')}</p>`}
+   <div class="row mt"><input id="newClass" placeholder="${L('Новый класс','New class')}" style="flex:1"><button data-act="addClass">＋</button></div>
+   <p class="small mute mt">${L('Сбалансированный датасет — примерно равное число рамок каждого класса. Ориентир: от 100 рамок на класс.','A balanced dataset has a similar number of boxes per class. Aim for 100+ boxes per class.')}</p>
+   <hr style="border:0;border-top:1px solid var(--line);margin:14px 0"><button class="red sm" data-act="deleteProject">${L('Удалить проект','Delete project')}</button></div></div>`;
+}
+
+/* ---------- версии ---------- */
+const taskName=t=>t==='segment'?L('сегментация','segmentation'):L('детекция','detection');
+function shapeStats(){let shapes=0,contours=0;S.images.forEach(i=>i.boxes.forEach(b=>{shapes++;if(b.length>=12)contours++;}));return [shapes,contours];}   // контур — мультилиния от 3 точек
+function taskHint(task,contours,shapes){
+  if(task==='segment')return L(`Модель учится выделять маску объекта. Контуров: ${contours} из ${shapes} фигур; рамки и отрезки из двух точек войдут как прямоугольные маски — лучше обвести их мультилинией.`,`The model learns object masks. Outlines: ${contours} of ${shapes} shapes; boxes and two-point lines become rectangular masks — outline them with a polyline instead.`);
+  return L('Модель учится находить рамку объекта; от мультилиний берётся описанный прямоугольник.','The model learns bounding boxes; polylines contribute their enclosing rectangle.');
+}
+function splitBar(s){const total=Math.max(1,s.train+s.valid+s.test);return `<div class="split"><span style="flex:${s.train};background:#f59e0b">${s.train}</span><span style="flex:${s.valid};background:#3b82f6">${s.valid}</span>${s.test?`<span style="flex:${s.test};background:#8b5cf6">${s.test}</span>`:''}</div><div class="small mute">Train ${Math.round(100*s.train/total)}% · Valid ${Math.round(100*s.valid/total)}% · Test ${Math.round(100*s.test/total)}%</div>`;}
+function viewVersions(){
+  const annotated=S.images.filter(i=>i.annotated).length,d=S.info.defaults||{},[shapes,contours]=shapeStats();
+  return `<h1>${L('Версии датасета','Dataset versions')}</h1><p class="sub">${L('Версия — неизменяемый снимок размеченных кадров с разбиением train/valid/test. Обучение всегда запускается на версии.','A version is an immutable snapshot of annotated images with a train/valid/test split. Training always runs on a version.')}</p>
+  <div class="grid g2"><div>${S.project.versions.slice().reverse().map(v=>`<div class="card" style="margin-bottom:12px"><div class="row"><h2 style="margin:0">v${v.id}</h2><span class="chip ${v.task==='segment'?'run':''}">${taskName(v.task)}</span><span class="mute small">${fmtDate(v.created)}</span><span class="grow"></span>
+     <button class="pri sm" data-act="trainVersion" data-v="${v.id}">⚡ ${L('Обучить','Train')}</button><a class="btn sm" href="/train/api/projects/${pid()}/versions/${v.id}/dataset.tar">⬇ .tar</a><button class="sm red" data-act="deleteVersion" data-v="${v.id}">✕</button></div>
+     <p class="small mute">${v.images} ${L('кадров','images')} (${v.null_images} ${L('без объектов','null')}) · ${v.image_size}px · ${v.classes.map((c,i)=>h(c)+' '+(v.class_counts[i]||0)).join(', ')}</p>${splitBar(v.split)}
+     <p class="small mute" style="margin-bottom:0">${L('Аугментации','Augmentations')}: ${[v.augment.fliplr&&L('отражение ↔','flip ↔'),v.augment.flipud&&L('отражение ↕','flip ↕'),v.augment.degrees&&('±'+v.augment.degrees+'°'),v.augment.mosaic&&L('мозаика','mosaic'),L('яркость','brightness')+' '+v.augment.brightness,L('насыщенность','saturation')+' '+v.augment.saturation].filter(Boolean).join(', ')}</p></div>`).join('')||`<div class="card empty">${L('Версий пока нет. Создайте первую — справа.','No versions yet. Generate the first one on the right.')}</div>`}</div>
+  <div class="card"><h2>${L('Создать версию','Generate version')}</h2><p class="small mute">${annotated} ${L('размеченных кадров войдут в версию','annotated images will be included')}</p>
+   <label class="f">${L('Тип задачи','Task')}<select id="vTask" data-change="vTask"><option value="detect">${L('Детекция — рамки объектов','Detection — bounding boxes')}</option><option value="segment" ${contours?'':'disabled'}>${L('Сегментация — контуры (мультилинии)','Segmentation — outlines (polylines)')}${contours?'':L(' · нет контуров',' · no outlines')}</option></select></label>
+   <p class="small mute" id="vTaskHint">${taskHint('detect',contours,shapes)}</p>
+   <h3>${L('Разбиение','Split')}</h3><div class="row"><label class="f" style="flex:1">Valid, %<input id="vValid" type="number" min="1" max="50" value="20"></label><label class="f" style="flex:1">Test, %<input id="vTest" type="number" min="0" max="40" value="10"></label></div>
+   <h3>${L('Предобработка','Preprocessing')}</h3><label class="f">${L('Размер входа сети, пикс','Network input size, px')}<select id="vSize">${[320,416,512,640].map(s=>`<option ${s===(d.image_size||640)?'selected':''}>${s}</option>`).join('')}</select></label>
+   <label class="c"><input type="checkbox" id="vNull" checked>${L('Включать кадры без объектов','Include null images')}</label>
+   <h3 class="mt">${L('Аугментации при обучении','Training augmentations')}</h3>
+   <label class="c"><input type="checkbox" id="aFliplr" checked>${L('Отражение по горизонтали','Horizontal flip')}</label>
+   <label class="c"><input type="checkbox" id="aFlipud">${L('Отражение по вертикали','Vertical flip')}</label>
+   <label class="c"><input type="checkbox" id="aMosaic" checked>${L('Мозаика (склейка 4 кадров)','Mosaic (4-image collage)')}</label>
+   <div class="row"><label class="f" style="flex:1">${L('Поворот, ±°','Rotation, ±°')}<input id="aDeg" type="number" min="0" max="45" value="0"></label><label class="f" style="flex:1">${L('Яркость, 0–0.9','Brightness, 0–0.9')}<input id="aBright" type="number" min="0" max="0.9" step="0.1" value="0.4"></label><label class="f" style="flex:1">${L('Насыщенность','Saturation')}<input id="aSat" type="number" min="0" max="0.9" step="0.1" value="0.7"></label></div>
+   <button class="pri" data-act="generate" ${annotated<2?'disabled':''}>⧉ ${L('Создать версию','Generate')}</button>${annotated<2?`<p class="small mute">${L('Нужно минимум 2 размеченных кадра.','At least 2 annotated images are required.')}</p>`:''}</div></div>`;
+}
+
+/* ---------- обучение ---------- */
+const STATE={queued:['warn',()=>L('в очереди','queued')],uploading:['run',()=>L('отправка датасета','uploading')],running:['run',()=>L('обучение','training')],done:['ok',()=>L('готово','done')],failed:['bad',()=>L('ошибка','failed')],canceled:['warn',()=>L('отменено','canceled')]};
+const stateChip=s=>{const d=STATE[s]||['',()=>s];return `<span class="chip ${d[0]}">${d[1]()}</span>`;};
+function viewTrain(){
+  const d=S.info.defaults||{},versions=S.project.versions,local=S.info.local_training,saved=S.project.server_url||d.server_url||'';
+  if(!versions.length)return `<h1>${L('Обучение','Train')}</h1><div class="card empty">${L('Сначала создайте версию датасета.','Generate a dataset version first.')} <a href="#/p/${pid()}/versions">${L('Версии','Versions')}</a></div>`;
+  const wanted=Number(sessionStorage.getItem('trainVersion'))||versions[versions.length-1].id;
+  return `<h1>${L('Обучение модели','Train a model')}</h1><p class="sub">${L('Детектор YOLO дообучается на выбранной версии датасета и экспортируется в ONNX для устройства.','A YOLO detector is fine-tuned on the selected dataset version and exported to ONNX for the device.')}</p>
+  <div class="grid g2"><div><div class="card" id="jobPanel"><div class="empty">${L('Запусков пока нет','No training runs yet')}</div></div>
+   <div class="card mt"><h2>${L('Запуски','Runs')}</h2><table><tr><th>#</th><th>${L('Версия','Version')}</th><th>${L('Где','Where')}</th><th>${L('Эпох','Epochs')}</th><th>mAP50</th><th></th><th></th></tr>
+   ${S.project.jobs.slice().reverse().map(j=>`<tr class="pick ${j.id===S.jobId?'on':''}" data-act="pickJob" data-id="${j.id}"><td><b>${j.id}</b><br><span class="small mute">${fmtDate(j.created)}</span></td><td>v${j.version}<br><span class="small mute">${taskName(j.task)}</span></td><td>${j.target==='remote'?L('сервер','server'):L('устройство','device')}</td><td>${j.epochs}</td><td>${pct(j.task==='segment'?(j.metrics||{}).mask_map50:(j.metrics||{}).map50)}</td><td>${stateChip(j.state)}</td><td><button class="sm ghost red" data-act="deleteJob" data-id="${j.id}">✕</button></td></tr>`).join('')}</table></div></div>
+  <div class="card"><h2>${L('Новый запуск','New run')}</h2>
+   <label class="f">${L('Версия датасета','Dataset version')}<select id="tVersion">${versions.slice().reverse().map(v=>`<option value="${v.id}" ${v.id===wanted?'selected':''}>v${v.id} — ${taskName(v.task)}, ${v.images} ${L('кадров','images')}, ${v.image_size}px</option>`).join('')}</select></label>
+   <h3>${L('Где обучать','Where to train')}</h3>
+   <label class="c"><input type="radio" name="tTarget" value="local" data-change="target" ${local?'checked':'disabled'}>${L('На устройстве','On the device')} <span class="mute small">${local?L('(медленно, CPU)','(slow, CPU)'):L('(недоступно на MTV3)','(not available on MTV3)')}</span></label>
+   <label class="c"><input type="radio" name="tTarget" value="remote" data-change="target" ${local?'':'checked'}>${L('На внешнем сервере','On an external server')} <span class="mute small">(GPU)</span></label>
+   <div id="tRemote"><label class="f">${L('Адрес сервера обучения','Training server URL')}<input id="tServer" placeholder="http://192.168.1.10:8090" value="${h(saved)}"></label>
+    <label class="f">${L('Токен (если задан на сервере)','Token (if the server requires one)')}<input id="tToken" type="password" value="${h(token())}"></label>
+    <div class="row"><button class="sm" data-act="checkServer">${L('Проверить сервер','Check server')}</button><span id="tServerInfo" class="small"></span></div></div>
+   <h3 class="mt">${L('Параметры','Parameters')}</h3>
+   <label class="f">${L('Базовая модель','Base model')}<select id="tModel">${['yolo11n.pt','yolo11s.pt','yolo11m.pt','yolov8n.pt','yolov8s.pt'].map(m=>`<option ${m===(d.base_model||'yolo11n.pt')?'selected':''}>${m}</option>`).join('')}</select></label>
+   <div class="row"><label class="f" style="flex:1">${L('Эпох','Epochs')}<input id="tEpochs" type="number" min="1" max="1000" value="${d.epochs||50}"></label><label class="f" style="flex:1">${L('Размер батча','Batch size')}<input id="tBatch" type="number" min="1" max="128" value="8"></label></div>
+   <button class="pri" data-act="startJob" ${S.status.job?'disabled':''}>⚡ ${L('Начать обучение','Start training')}</button>
+   ${S.status.job?`<p class="small mute">${L('Уже идёт обучение — дождитесь завершения или отмените его.','A training run is in progress — wait for it or cancel it.')}</p>`:''}</div></div>`;
+}
+function updateTrainForm(){const remote=$('#tRemote');if(remote)remote.hidden=!document.querySelector('input[name=tTarget][value=remote]').checked;}
+async function refreshJob(force){
+  if(S.route.tab!=='train'||!S.project)return;
+  if(!S.jobId){const a=S.status.job&&S.status.job.project===pid()?S.status.job.id:null;const last=S.project.jobs[S.project.jobs.length-1];S.jobId=a||(last&&last.id)||null;if(!S.jobId)return;document.querySelectorAll('tr.pick').forEach(r=>r.classList.toggle('on',r.dataset.id===S.jobId));}
+  if(!force&&S.job&&S.job.id===S.jobId&&STATE[S.job.state]&&['done','failed','canceled'].includes(S.job.state))return;
+  try{const before=S.job&&S.job.id===S.jobId?S.job.state:null;S.job=await api(`projects/${pid()}/jobs/${S.jobId}`);
+    if(before&&before!==S.job.state&&['done','failed','canceled'].includes(S.job.state)){await reloadProject(false);S.info=await api('info');render();return;}
+    renderJob();}catch(e){S.jobId=null;S.job=null;}
+}
+function metricTiles(j,m){
+  const tiles=j.task==='segment'?[[m.mask_map50,L('mAP50 маски','Mask mAP50')],[m.mask_map5095,L('mAP50-95 маски','Mask mAP50-95')],[m.map50,L('mAP50 рамки','Box mAP50')],[m.recall,'Recall']]:[[m.map50,'mAP50'],[m.map5095,'mAP50-95'],[m.precision,'Precision'],[m.recall,'Recall']];
+  return `<div class="kv">${tiles.map(([value,name])=>`<div><b>${pct(value)}</b><span>${name}</span></div>`).join('')}</div>`;
+}
+function renderJob(){
+  const panel=$('#jobPanel'),j=S.job;if(!panel||!j)return;
+  const st=j.status||{},hist=st.history||[],m=hist.length?hist[hist.length-1]:(j.metrics||{}),live=['queued','uploading','running'].includes(j.state);
+  const phase={starting:L('запуск','starting'),exporting:L('экспорт ONNX','exporting ONNX'),converting:L('конвертация RKNN','converting to RKNN'),queued:L('в очереди на сервере','queued on the server')}[st.state]||'';
+  const done=st.epochs?Math.min(100,100*(st.epoch||0)/st.epochs):0;
+  panel.innerHTML=`<div class="row"><h2 style="margin:0">${j.id} · v${j.version} · ${taskName(j.task)}</h2>${stateChip(j.state)}<span class="mute small">${live?h(phase):''}</span><span class="grow"></span>
+    ${live?`<button class="sm red" data-act="cancelJob">${L('Отменить','Cancel')}</button>`:''}${j.state==='done'?`<button class="sm pri" data-act="deploy" data-id="${j.id}">⬇ ${L('Развернуть на устройстве','Deploy to device')}</button>`:''}</div>
+   ${j.message&&j.state!=='canceled'?`<p class="chip ${j.state==='failed'?'bad':'warn'} mt" style="white-space:normal">${h(j.message)}</p>`:''}
+   <div class="bar mt"><span style="width:${j.state==='done'?100:done}%;background:var(--acc)"></span></div><p class="small mute">${L('Эпоха','Epoch')} ${st.epoch||0} / ${st.epochs||j.epochs} · ${h(j.base_model)} · ${j.image_size}px · batch ${j.batch}${j.target==='remote'?' · '+h(j.server_url):''}</p>
+   ${metricTiles(j,m)}
+   <div class="grid g2e mt"><div><h3>mAP</h3><canvas class="chart" id="chMap"></canvas></div><div><h3>${L('Ошибка обучения','Training loss')}</h3><canvas class="chart" id="chLoss"></canvas></div></div>
+   <details class="mt" ${j.state==='failed'||live?'open':''}><summary class="mute small" style="cursor:pointer">${L('Журнал обучения','Training log')}</summary><pre class="log" id="jobLog">${h(j.log||'')}</pre>
+   <a class="small" href="/train/api/projects/${pid()}/jobs/${j.id}/train.log" target="_blank">${L('Открыть журнал целиком','Open full log')}</a></details>`;
+  const log=$('#jobLog');if(log)log.scrollTop=log.scrollHeight;
+  chart($('#chMap'),j.task==='segment'?[{name:L('маска','mask'),color:'#6d28d9',values:hist.map(e=>e.mask_map50)},{name:L('рамка','box'),color:'#f59e0b',values:hist.map(e=>e.map50)}]:[{name:'mAP50',color:'#6d28d9',values:hist.map(e=>e.map50)},{name:'mAP50-95',color:'#f59e0b',values:hist.map(e=>e.map5095)}],1,st.epochs||j.epochs);
+  chart($('#chLoss'),[{name:'box',color:'#3b82f6',values:hist.map(e=>e.box_loss)},{name:'cls',color:'#ef4444',values:hist.map(e=>e.cls_loss)}].concat(j.task==='segment'?[{name:'seg',color:'#10b981',values:hist.map(e=>e.seg_loss)}]:[]),null,st.epochs||j.epochs);
+}
+function chart(canvas,series,yMax,xMax){
+  if(!canvas)return;const ratio=window.devicePixelRatio||1,w=canvas.clientWidth,ht=canvas.clientHeight;canvas.width=w*ratio;canvas.height=ht*ratio;
+  const g=canvas.getContext('2d');g.scale(ratio,ratio);const pad={l:34,r:8,t:8,b:20},pw=w-pad.l-pad.r,ph=ht-pad.t-pad.b;
+  const all=series.flatMap(s=>s.values).filter(v=>v!=null),top=yMax||Math.max(.001,...all)*1.1,n=Math.max(2,xMax||1,...series.map(s=>s.values.length));
+  g.font='10px system-ui';g.fillStyle='#8a899a';g.strokeStyle='#e4e4ec';g.lineWidth=1;
+  for(let i=0;i<=4;i++){const y=pad.t+ph-ph*i/4;g.beginPath();g.moveTo(pad.l,y);g.lineTo(w-pad.r,y);g.stroke();g.fillText((top*i/4).toFixed(top>=10?0:2),2,y+3);}
+  g.fillText('1',pad.l,ht-5);g.fillText(String(n),w-pad.r-g.measureText(String(n)).width,ht-5);
+  series.forEach((s,index)=>{g.strokeStyle=s.color;g.lineWidth=2;g.beginPath();let started=false;
+    s.values.forEach((v,i)=>{if(v==null)return;const x=pad.l+pw*i/(n-1),y=pad.t+ph-ph*Math.min(v,top)/top;if(started)g.lineTo(x,y);else{g.moveTo(x,y);started=true;}});g.stroke();
+    if(s.values.length===1&&s.values[0]!=null){g.fillStyle=s.color;g.beginPath();g.arc(pad.l,pad.t+ph-ph*Math.min(s.values[0],top)/top,3,0,7);g.fill();}
+    g.fillStyle=s.color;g.fillRect(pad.l+8+index*84,pad.t+2,10,3);g.fillStyle='#55546a';g.fillText(s.name,pad.l+22+index*84,pad.t+7);});
+}
+
+/* ---------- модели ---------- */
+function viewDeploy(){
+  const done=S.project.jobs.filter(j=>j.state==='done').reverse(),active=S.info.active_model||'';
+  const isActive=j=>active===`${pid()}-${j.id}.onnx`||active===`${pid()}-${j.id}.rknn`;
+  return `<h1>${L('Модели','Models')}</h1><p class="sub">${L('Обученные модели проекта. «Развернуть» копирует модель на устройство и включает режим детекции объектов.','Trained models of the project. "Deploy" copies the model to the device and switches it to object detection.')}</p>
+  <div class="grid g2"><div>${done.map(j=>{const m=j.metrics||{};return `<div class="card" style="margin-bottom:12px"><div class="row"><h2 style="margin:0">${j.id}</h2><span class="mute small">${taskName(j.task)} · v${j.version} · ${h(j.base_model)} · ${j.image_size}px · ${j.epochs} ${L('эпох','epochs')} · ${fmtDate(j.finished)}</span><span class="grow"></span>${isActive(j)?`<span class="chip ok">● ${L('работает на устройстве','running on device')}</span>`:''}</div>
+     <div class="mt">${metricTiles(j,m)}</div>
+     <div class="row mt"><button class="pri" data-act="deploy" data-id="${j.id}">⬇ ${isActive(j)?L('Развернуть заново','Redeploy'):L('Развернуть на устройстве','Deploy to device')}</button><a class="btn" href="/train/api/projects/${pid()}/jobs/${j.id}/model.onnx">ONNX</a>${S.info.board==='mtv3'?`<a class="btn" href="/train/api/projects/${pid()}/jobs/${j.id}/model.rknn">RKNN</a>`:''}<span class="small mute">${j.classes.map(h).join(', ')}</span></div></div>`;}).join('')||`<div class="card empty">${L('Обученных моделей пока нет.','No trained models yet.')} <a href="#/p/${pid()}/train">${L('Обучение','Train')}</a></div>`}</div>
+  <div class="card"><h2>${L('Результат на устройстве','Live result')}</h2><img class="stream" src="/preview.mjpg?t=${Date.now()}" alt="">
+   <p class="small mute mt">${L('Активная модель','Active model')}: <b>${h(active||'—')}</b><br>${L('Режим','Mode')}: ${h(S.info.processing_mode||'')}</p>
+   <a class="btn sm" href="/">${L('Настройки детектора (порог уверенности, NMS)','Detector settings (confidence, NMS)')}</a></div></div>`;
+}
+
+/* ---------- редактор разметки ---------- */
+const E={open:false,idx:0,boxes:[],sel:-1,tool:'box',cls:0,drag:null,hover:null,dirty:false,isNull:false,undo:[],img:null,W:1,H:1,prev:null,timer:null,poly:null};
+const cv=$('#cv'),g2=cv.getContext('2d');
+/* Фигура разметки: рамка {c,x,y,w,h} или мультилиния — то же плюс pts:[[x,y],…] и closed.
+   На сервере мультилиния хранится как [c,cx,cy,w,h,'L'|'P',x1,y1,…]; рамка вокруг точек идёт в обучение. */
+const fromLabel=b=>{const s={c:b[0],x:b[1]-b[3]/2,y:b[2]-b[4]/2,w:b[3],h:b[4]};if(b.length>5){s.closed=b[5]==='P';s.pts=[];for(let i=6;i+1<b.length;i+=2)s.pts.push([b[i],b[i+1]]);}return s;};
+const toLabel=b=>{const base=[b.c,b.x+b.w/2,b.y+b.h/2,b.w,b.h];return b.pts?base.concat([b.closed?'P':'L'],b.pts.flat()):base;};
+function bounds(b){const xs=b.pts.map(p=>p[0]),ys=b.pts.map(p=>p[1]);b.x=Math.min(...xs);b.y=Math.min(...ys);b.w=Math.max(...xs)-b.x;b.h=Math.max(...ys)-b.y;return b;}
+const clone=v=>JSON.parse(JSON.stringify(v));
+function openEditor(name){E.idx=S.images.findIndex(i=>i.name===name);if(E.idx<0)return;E.open=true;$('#editor').hidden=false;
+  $('#edBack').textContent='← '+L('Назад','Back');$('#edNull').textContent='∅ '+L('Нет объектов','Null')+' (N)';$('#edDel').textContent=L('Удалить кадр','Delete image');$('#edNextBtn').textContent=L('Далее','Next')+' →';
+  $('#toolBox').title=L('Рамка (B)','Box (B)');$('#toolLine').title=L('Мультилиния (L)','Polyline (L)');$('#toolSelect').title=L('Выбор и правка (V)','Select and edit (V)');
+  loadImage();}
+function loadImage(){
+  const image=S.images[E.idx];E.boxes=image.boxes.map(fromLabel);E.isNull=image.annotated&&!image.boxes.length;E.sel=-1;E.undo=[];E.dirty=false;E.drag=null;E.poly=null;
+  E.cls=Math.min(E.cls,Math.max(0,S.project.classes.length-1));
+  const picture=new Image();E.img=null;picture.onload=()=>{E.img=picture;fit();renderSide();draw();};picture.src=imgUrl(image.name);
+  $('#edSaved').textContent='';renderSide();draw();
+}
+function fit(){if(!E.img)return;const stage=$('#stage'),scale=Math.min((stage.clientWidth-20)/E.img.naturalWidth,(stage.clientHeight-20)/E.img.naturalHeight);
+  E.W=Math.max(50,Math.floor(E.img.naturalWidth*scale));E.H=Math.max(50,Math.floor(E.img.naturalHeight*scale));const ratio=window.devicePixelRatio||1;
+  cv.style.width=E.W+'px';cv.style.height=E.H+'px';cv.width=E.W*ratio;cv.height=E.H*ratio;g2.setTransform(ratio,0,0,ratio,0,0);}
+function tracePoints(points){g2.beginPath();points.forEach((p,k)=>k?g2.lineTo(p[0]*E.W,p[1]*E.H):g2.moveTo(p[0]*E.W,p[1]*E.H));}
+function draw(){
+  if(!E.open)return;const image=S.images[E.idx];
+  $('#edName').textContent=image.name;$('#edPos').textContent=(E.idx+1)+' / '+S.images.length;
+  $('#edState').innerHTML=E.boxes.length?`<span class="chip ok">${E.boxes.length} ${L('объектов','shapes')}</span>`:E.isNull?`<span class="chip warn">${L('нет объектов','null')}</span>`:`<span class="chip">${L('не размечен','unannotated')}</span>`;
+  $('#toolBox').classList.toggle('on',E.tool==='box');$('#toolLine').classList.toggle('on',E.tool==='line');$('#toolSelect').classList.toggle('on',E.tool==='select');cv.style.cursor=E.tool==='select'?'default':'crosshair';
+  g2.clearRect(0,0,E.W,E.H);if(!E.img)return;g2.drawImage(E.img,0,0,E.W,E.H);
+  E.boxes.forEach((b,i)=>{const x=b.x*E.W,y=b.y*E.H,w=b.w*E.W,ht=b.h*E.H,color=clsColor(b.c),selected=i===E.sel;
+    g2.strokeStyle=color;g2.fillStyle=color+(selected?'44':'1f');
+    if(b.pts){tracePoints(b.pts);if(b.closed){g2.closePath();g2.fill();}g2.lineWidth=selected?3:2;g2.stroke();
+      g2.lineWidth=1;g2.setLineDash([4,4]);g2.strokeRect(x,y,w,ht);g2.setLineDash([]);}   // пунктир — рамка, которая пойдёт в обучение
+    else{g2.fillRect(x,y,w,ht);g2.lineWidth=selected?3:2;g2.strokeRect(x,y,w,ht);}
+    const label=clsName(b.c);g2.font='12px system-ui';const tw=g2.measureText(label).width+8,ty=y>18?y-17:y+1;g2.fillStyle=color;g2.fillRect(x-1,ty,tw,16);g2.fillStyle='#fff';g2.fillText(label,x+3,ty+12);
+    if(selected)handles(b).forEach(p=>{g2.fillStyle='#fff';g2.strokeStyle=color;g2.lineWidth=2;g2.fillRect(p.x*E.W-4,p.y*E.H-4,8,8);g2.strokeRect(p.x*E.W-4,p.y*E.H-4,8,8);});});
+  if(E.poly){const color=clsColor(E.cls);g2.strokeStyle=color;g2.lineWidth=2;tracePoints(E.poly);g2.stroke();
+    if(E.hover){const last=E.poly[E.poly.length-1];g2.setLineDash([6,4]);g2.beginPath();g2.moveTo(last[0]*E.W,last[1]*E.H);g2.lineTo(E.hover.x*E.W,E.hover.y*E.H);g2.stroke();g2.setLineDash([]);}
+    E.poly.forEach((p,k)=>{const first=k===0&&E.poly.length>=3;g2.beginPath();g2.arc(p[0]*E.W,p[1]*E.H,first?6:3.5,0,7);g2.fillStyle=first?color:'#fff';g2.fill();g2.stroke();});}
+  else if(E.drag&&E.drag.type==='new'){const a=E.drag.start,c=E.drag.cur;g2.strokeStyle=clsColor(E.cls);g2.lineWidth=2;g2.setLineDash([6,4]);g2.strokeRect(Math.min(a.x,c.x)*E.W,Math.min(a.y,c.y)*E.H,Math.abs(c.x-a.x)*E.W,Math.abs(c.y-a.y)*E.H);g2.setLineDash([]);}
+  else if(E.tool==='box'&&E.hover&&!E.drag){g2.strokeStyle='#ffffff88';g2.lineWidth=1;g2.beginPath();g2.moveTo(E.hover.x*E.W,0);g2.lineTo(E.hover.x*E.W,E.H);g2.moveTo(0,E.hover.y*E.H);g2.lineTo(E.W,E.hover.y*E.H);g2.stroke();}
+}
+function handles(b){
+  if(b.pts)return b.pts.map((p,v)=>({x:p[0],y:p[1],v}));          // у мультилинии маркеры — её вершины
+  const xs=[b.x,b.x+b.w/2,b.x+b.w],ys=[b.y,b.y+b.h/2,b.y+b.h],out=[];for(let r=0;r<3;r++)for(let c=0;c<3;c++)if(r!==1||c!==1)out.push({x:xs[c],y:ys[r],c,r});return out;}
+function handleAt(b,p){return handles(b).find(k=>Math.abs(k.x-p.x)*E.W<=8&&Math.abs(k.y-p.y)*E.H<=8)||null;}
+function boxAt(p){const px=6/E.W,py=6/E.H;let best=-1,area=9;E.boxes.forEach((b,i)=>{if(p.x>=b.x-px&&p.x<=b.x+b.w+px&&p.y>=b.y-py&&p.y<=b.y+b.h+py&&b.w*b.h<area){area=b.w*b.h;best=i;}});return best;}
+function pointer(e){const r=cv.getBoundingClientRect();return{x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))};}
+function pushUndo(){E.undo.push(JSON.stringify({b:E.boxes,n:E.isNull}));if(E.undo.length>60)E.undo.shift();}
+function changed(){E.dirty=true;$('#edSaved').textContent='…';clearTimeout(E.timer);E.timer=setTimeout(()=>saveImage().catch(fail),700);renderSide();draw();}
+async function saveImage(){
+  clearTimeout(E.timer);if(!E.dirty)return;E.dirty=false;
+  const image=S.images[E.idx],boxes=E.boxes.map(toLabel),annotated=boxes.length>0||E.isNull;
+  image.boxes=boxes;image.annotated=annotated;
+  await api(`projects/${pid()}/labels/${image.name}`,{annotated,boxes});
+  if(E.open)$('#edSaved').textContent=L('сохранено','saved');
+}
+function needClass(){if(S.project.classes.length)return false;toast(L('Сначала добавьте класс справа','Add a class on the right first'),true);const input=$('#edNewClass');if(input)input.focus();return true;}
+function finishPoly(closed){
+  const points=(E.poly||[]).filter((p,k,all)=>!k||Math.hypot((p[0]-all[k-1][0])*E.W,(p[1]-all[k-1][1])*E.H)>=3);E.poly=null;
+  if(points.length<(closed?3:2)){draw();return;}
+  pushUndo();E.boxes.push(bounds({c:E.cls,pts:points,closed}));E.sel=E.boxes.length-1;E.isNull=false;changed();
+}
+cv.onpointerdown=e=>{
+  if(!E.img)return;const p=pointer(e);cv.setPointerCapture(e.pointerId);
+  const grip=!E.poly&&E.sel>=0?handleAt(E.boxes[E.sel],p):null;
+  if(grip){pushUndo();E.drag={type:grip.v===undefined?'resize':'vertex',grip,orig:clone(E.boxes[E.sel])};return;}
+  if(E.tool==='line'){if(needClass())return;
+    if(E.poly&&E.poly.length>=3&&Math.hypot((p.x-E.poly[0][0])*E.W,(p.y-E.poly[0][1])*E.H)<=9){finishPoly(true);return;}   // щелчок по первой точке замыкает контур
+    (E.poly=E.poly||[]).push([p.x,p.y]);E.sel=-1;renderSide();draw();return;}
+  if(E.tool==='select'){E.sel=boxAt(p);if(E.sel>=0){pushUndo();E.drag={type:'move',start:p,orig:clone(E.boxes[E.sel]),moved:false};}renderSide();draw();return;}
+  E.drag={type:'new',start:p,cur:p};
+};
+cv.ondblclick=()=>{if(E.poly)finishPoly(false);};
+cv.onpointermove=e=>{
+  const p=pointer(e);E.hover=p;const d=E.drag;
+  if(d&&d.type==='new')d.cur=p;
+  else if(d&&d.type==='move'){const o=d.orig,b=E.boxes[E.sel],dx=Math.max(-o.x,Math.min(1-o.x-o.w,p.x-d.start.x)),dy=Math.max(-o.y,Math.min(1-o.y-o.h,p.y-d.start.y));
+    b.x=o.x+dx;b.y=o.y+dy;if(o.pts)b.pts=o.pts.map(q=>[q[0]+dx,q[1]+dy]);d.moved=true;}
+  else if(d&&d.type==='vertex'){const b=E.boxes[E.sel];b.pts[d.grip.v]=[p.x,p.y];bounds(b);d.moved=true;}
+  else if(d&&d.type==='resize'){const o=d.orig,b=E.boxes[E.sel];let x1=o.x,y1=o.y,x2=o.x+o.w,y2=o.y+o.h;
+    if(d.grip.c===0)x1=p.x;if(d.grip.c===2)x2=p.x;if(d.grip.r===0)y1=p.y;if(d.grip.r===2)y2=p.y;
+    b.x=Math.min(x1,x2);b.y=Math.min(y1,y2);b.w=Math.max(4/E.W,Math.abs(x2-x1));b.h=Math.max(4/E.H,Math.abs(y2-y1));d.moved=true;}
+  draw();
+};
+cv.onpointerup=e=>{
+  const d=E.drag;E.drag=null;if(!d){return;}const p=pointer(e);
+  if(d.type==='new'){const w=Math.abs(p.x-d.start.x),ht=Math.abs(p.y-d.start.y);
+    if(w*E.W>=5&&ht*E.H>=5){if(needClass()){draw();return;}
+      pushUndo();E.boxes.push({c:E.cls,x:Math.min(p.x,d.start.x),y:Math.min(p.y,d.start.y),w,h:ht});E.sel=E.boxes.length-1;E.isNull=false;changed();}
+    else{E.sel=boxAt(p);renderSide();draw();}}
+  else if(d.moved)changed();else{E.undo.pop();draw();}
+};
+cv.onpointerleave=()=>{E.hover=null;draw();};
+function renderSide(){
+  const counts=S.project.classes.map(()=>0);E.boxes.forEach(b=>{if(counts[b.c]!==undefined)counts[b.c]++;});
+  const size=b=>b.pts?`${b.closed?L('контур','polygon'):L('линия','line')} · ${b.pts.length} ${L('точек','pts')}`:`${Math.round(b.w*(E.img?E.img.naturalWidth:0))}×${Math.round(b.h*(E.img?E.img.naturalHeight:0))}`;
+  $('#edSide').innerHTML=`<h3>${L('Классы','Classes')}</h3>`+S.project.classes.map((c,i)=>`<div class="cls ${i===E.cls?'on':''}" data-act="edClass" data-i="${i}"><span class="sw" style="background:${h(c.color)}"></span>${h(c.name)}<span class="mute small">${counts[i]||''}</span>${i<9?`<kbd>${i+1}</kbd>`:''}</div>`).join('')+
+   `<div class="row" style="margin:8px 0 16px"><input id="edNewClass" placeholder="${L('Новый класс','New class')}" style="flex:1;width:0"><button data-act="edAddClass">＋</button></div>
+   <h3>${L('Разметка кадра','Shapes in image')}</h3>`+(E.boxes.map((b,i)=>`<div class="cls ${i===E.sel?'on':''}" data-act="edSelect" data-i="${i}"><span class="sw" style="background:${clsColor(b.c)}"></span>${h(clsName(b.c))}<span class="mute small">${size(b)}</span></div>`).join('')||`<p class="mute small">${L('Протяните рамку по объекту или обведите его мультилинией','Drag a box over an object or outline it with a polyline')}</p>`)+
+   (E.tool==='line'?`<p class="mute small" style="margin-top:10px">${L('Мультилиния: щелчки ставят точки; двойной щелчок или Enter завершают линию, щелчок по первой точке замыкает контур. Версия «сегментация» обучает модель по контуру, версия «детекция» — по рамке вокруг точек (пунктир).','Polyline: click to add points; double-click or Enter finishes the line, a click on the first point closes the outline. A "segmentation" version trains on the outline, a "detection" version on the box around the points (dashed).')}</p>`:'')+
+   `<h3 style="margin-top:18px">${L('Клавиши','Shortcuts')}</h3><div class="keys"><kbd>B</kbd> ${L('рамка','box')} · <kbd>L</kbd> ${L('мультилиния','polyline')} · <kbd>V</kbd> ${L('выбор','select')}<br><kbd>Enter</kbd> ${L('завершить линию','finish polyline')} · <kbd>⌫</kbd> ${L('убрать точку','remove point')}<br><kbd>1</kbd>–<kbd>9</kbd> ${L('класс','class')}<br><kbd>←</kbd> <kbd>→</kbd> ${L('кадры','images')}<br><kbd>Del</kbd> ${L('удалить объект','delete shape')}<br><kbd>N</kbd> ${L('нет объектов','null')} · <kbd>R</kbd> ${L('как на прошлом кадре','repeat previous')}<br><kbd>Ctrl+Z</kbd> ${L('отмена','undo')} · <kbd>Esc</kbd> ${L('закрыть','close')}</div>`;
+}
+async function step(delta){
+  await saveImage().catch(fail);if(E.boxes.length)E.prev=JSON.stringify(E.boxes);
+  const next=E.idx+delta;if(next<0||next>=S.images.length){toast(L('Это последний кадр','No more images'));return;}
+  E.idx=next;loadImage();
+}
+async function closeEditor(){await saveImage().catch(fail);E.open=false;$('#editor').hidden=true;if(S.route.image){S.route.image=undefined;history.replaceState(null,'',`#/p/${pid()}/${S.route.tab}`);}try{await reloadProject(false);}catch(e){}render();}
+function setClass(i){if(i<0||i>=S.project.classes.length)return;E.cls=i;if(E.sel>=0&&E.boxes[E.sel].c!==i){pushUndo();E.boxes[E.sel].c=i;changed();}else{renderSide();draw();}}
+function removeSelected(){if(E.sel<0)return;pushUndo();E.boxes.splice(E.sel,1);E.sel=-1;changed();}
+function undo(){E.poly=null;const last=E.undo.pop();if(!last)return;const state=JSON.parse(last);E.boxes=state.b;E.isNull=state.n;E.sel=-1;changed();}
+async function addClass(name){
+  name=name.trim();if(!name)return;
+  S.project=await api('projects/'+pid(),{classes:[...S.project.classes,{name}]});
+  if(E.open){E.cls=S.project.classes.length-1;renderSide();draw();}else render();
+}
+window.addEventListener('resize',()=>{if(E.open){fit();draw();}else if(S.job)renderJob();});
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&!$('#modal').hidden){closeModal();return;}
+  const typing=/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName);
+  if(typing&&e.key==='Enter'){const map={edNewClass:'edAddClass',newClass:'addClass',npName:'createProject',npClasses:'createProject'};if(map[e.target.id])actions[map[e.target.id]](e.target);return;}
+  if(!E.open||typing)return;
+  const key=e.key.toLowerCase();
+  if((e.ctrlKey||e.metaKey)&&key==='z'){e.preventDefault();undo();}
+  else if(e.ctrlKey||e.metaKey||e.altKey)return;
+  else if(E.poly&&key==='enter'){e.preventDefault();finishPoly(false);}
+  else if(E.poly&&key==='escape'){E.poly=null;draw();}
+  else if(E.poly&&(key==='backspace'||key==='delete')){e.preventDefault();E.poly.pop();if(!E.poly.length)E.poly=null;draw();}
+  else if(key==='l'||key==='д'){E.tool='line';E.sel=-1;renderSide();draw();}
+  else if(key==='escape'){if(E.sel>=0){E.sel=-1;renderSide();draw();}else closeEditor();}
+  else if(key==='arrowright'||key==='d'||key==='в'){e.preventDefault();step(1);}
+  else if(key==='arrowleft'||key==='a'||key==='ф'){e.preventDefault();step(-1);}
+  else if(key==='delete'||key==='backspace'){e.preventDefault();removeSelected();}
+  else if(key==='b'||key==='и'){E.tool='box';E.poly=null;E.sel=-1;renderSide();draw();}else if(key==='v'||key==='м'){E.tool='select';E.poly=null;renderSide();draw();}
+  else if(key==='n'||key==='т')actions.edNull();else if(key==='r'||key==='к')actions.edRepeat();
+  else if(/^[1-9]$/.test(e.key))setClass(Number(e.key)-1);
+});
+
+/* ---------- действия ---------- */
+const actions={
+  lang(){S.lang=S.lang==='ru'?'en':'ru';localStorage.setItem('trainLang',S.lang);render();},
+  newProject(){modal(`<h2>${L('Новый проект','New project')}</h2><label class="f">${L('Название','Name')}<input id="npName" maxlength="60"></label><label class="f">${L('Классы объектов через запятую (можно добавить позже)','Object classes, comma-separated (can be added later)')}<input id="npClasses" placeholder="cube, ball"></label><div class="row end"><button data-act="closeModal">${L('Отмена','Cancel')}</button><button class="pri" data-act="createProject">${L('Создать','Create')}</button></div>`);},
+  closeModal,
+  async createProject(){const name=$('#npName').value.trim();if(!name){$('#npName').focus();return;}const project=await api('projects',{name,classes:$('#npClasses').value.split(',').map(s=>s.trim()).filter(Boolean)});closeModal();location.hash=`#/p/${project.id}/upload`;},
+  openProject(el){location.hash=`#/p/${el.dataset.id}/upload`;},
+  async deleteProject(){if(!confirm(L('Удалить проект со всеми кадрами, версиями и моделями?','Delete the project with all images, versions and models?')))return;await api(`projects/${pid()}/delete`,{});location.hash='#/';},
+  async recStart(){S.status.recording=await api(`projects/${pid()}/record`,{action:'start',fps:Number($('#recFps').value),max_frames:Number($('#recMax').value)||300});renderRecord();renderChips();},
+  async recSnap(){S.status.recording=await api(`projects/${pid()}/record`,{action:'snapshot'});renderRecord();},
+  async recStop(){S.status.recording=await api(`projects/${pid()}/record`,{action:'stop'});renderRecord();renderChips();},
+  openImage(el){openEditor(el.dataset.name);},
+  pick(el){if(el.checked)S.picked.add(el.dataset.name);else S.picked.delete(el.dataset.name);render();},
+  pickAll(){const list=filtered();if(list.every(i=>S.picked.has(i.name)))S.picked.clear();else list.forEach(i=>S.picked.add(i.name));render();},
+  async deletePicked(){if(!S.picked.size||!confirm(L(`Удалить кадров: ${S.picked.size}?`,`Delete ${S.picked.size} images?`)))return;await api(`projects/${pid()}/images/delete`,{names:[...S.picked]});S.picked.clear();await reloadProject(true);render();},
+  more(){S.limit+=120;render();},
+  startAnnotate(){const first=S.images.find(i=>!i.annotated);if(first)openEditor(first.name);},
+  addClass(){return addClass($('#newClass').value);},
+  async renameClass(el){const i=Number(el.dataset.i),name=prompt(L('Новое название класса','New class name'),S.project.classes[i].name);if(!name||!name.trim())return;const classes=S.project.classes.map((c,k)=>k===i?{...c,name:name.trim()}:c);S.project=await api('projects/'+pid(),{classes});render();},
+  async deleteClass(el){const i=Number(el.dataset.i);if(!confirm(L(`Удалить класс «${S.project.classes[i].name}» и все его рамки?`,`Delete class "${S.project.classes[i].name}" and all its boxes?`)))return;await api(`projects/${pid()}/classes/delete`,{index:i});await reloadProject(true);render();},
+  async generate(){const valid=Number($('#vValid').value),test=Number($('#vTest').value);
+    await api(`projects/${pid()}/versions`,{task:$('#vTask').value,valid,test,image_size:Number($('#vSize').value),include_null:$('#vNull').checked,augment:{fliplr:$('#aFliplr').checked,flipud:$('#aFlipud').checked,mosaic:$('#aMosaic').checked,degrees:Number($('#aDeg').value)||0,brightness:Number($('#aBright').value)||0,saturation:Number($('#aSat').value)||0}});
+    await reloadProject(false);render();toast(L('Версия создана','Version generated'));},
+  async deleteVersion(el){if(!confirm(L('Удалить версию датасета?','Delete this dataset version?')))return;await api(`projects/${pid()}/versions/${el.dataset.v}/delete`,{});await reloadProject(false);render();},
+  trainVersion(el){sessionStorage.setItem('trainVersion',el.dataset.v);location.hash=`#/p/${pid()}/train`;},
+  async checkServer(){const out=$('#tServerInfo');localStorage.setItem('trainToken',$('#tToken').value);out.textContent='…';
+    const r=await api('server-check?url='+encodeURIComponent($('#tServer').value.trim()));
+    out.innerHTML=r.ok?`<span class="chip ok">OK · ${h(r.server.device||'cpu')} · ultralytics ${h(r.server.ultralytics||'?')}${r.server.rknn?' · RKNN':''}</span>`:`<span class="chip bad">${h(r.error)}</span>`;},
+  async startJob(){const target=document.querySelector('input[name=tTarget]:checked').value;if(target==='remote')localStorage.setItem('trainToken',$('#tToken').value);
+    const job=await api(`projects/${pid()}/jobs`,{version:Number($('#tVersion').value),target,server_url:$('#tServer').value.trim(),base_model:$('#tModel').value,epochs:Number($('#tEpochs').value),batch:Number($('#tBatch').value)});
+    S.jobId=job.id;S.job=null;S.status=await api('status');await reloadProject(false);render();},
+  pickJob(el){S.jobId=el.dataset.id;S.job=null;document.querySelectorAll('tr.pick').forEach(r=>r.classList.toggle('on',r.dataset.id===S.jobId));refreshJob(true);},
+  async cancelJob(){if(!confirm(L('Отменить обучение?','Cancel training?')))return;await api(`projects/${pid()}/jobs/${S.jobId}/cancel`,{});},
+  async deleteJob(el,e){e.stopPropagation();if(!confirm(L('Удалить запуск и его модель?','Delete this run and its model?')))return;await api(`projects/${pid()}/jobs/${el.dataset.id}/delete`,{});if(S.jobId===el.dataset.id){S.jobId=null;S.job=null;}await reloadProject(false);render();},
+  async deploy(el){if(!confirm(L('Заменить модель детектора на устройстве и включить режим детекции объектов?','Replace the detector model on the device and switch to object detection?')))return;
+    await api(`projects/${pid()}/jobs/${el.dataset.id}/deploy`,{});S.info=await api('info');toast(L('Модель развёрнута','Model deployed'));if(S.route.tab==='deploy')render();else location.hash=`#/p/${pid()}/deploy`;},
+  edClose(){return closeEditor();},edPrev(){return step(-1);},edNext(){return step(1);},
+  edTool(el){E.tool=el.dataset.tool;E.poly=null;if(E.tool!=='select')E.sel=-1;renderSide();draw();},edUndo(){undo();},edRemove(){removeSelected();},
+  edNull(){pushUndo();E.boxes=[];E.sel=-1;E.isNull=!E.isNull;changed();},
+  edRepeat(){if(!E.prev){toast(L('На предыдущем кадре рамок не было','No boxes on the previous image'));return;}pushUndo();E.boxes=JSON.parse(E.prev);E.isNull=false;E.sel=-1;changed();},
+  edClass(el){setClass(Number(el.dataset.i));},
+  edSelect(el){E.sel=Number(el.dataset.i);E.tool='select';E.poly=null;renderSide();draw();},
+  edAddClass(){return addClass($('#edNewClass').value);},
+  async edDelete(){if(!confirm(L('Удалить этот кадр?','Delete this image?')))return;clearTimeout(E.timer);E.dirty=false;const image=S.images[E.idx];await api(`projects/${pid()}/images/delete`,{names:[image.name]});S.images.splice(E.idx,1);if(!S.images.length){closeEditor();return;}E.idx=Math.min(E.idx,S.images.length-1);loadImage();}
+};
+document.addEventListener('click',e=>{
+  const el=e.target.closest('[data-act]');if(!el||el.disabled)return;
+  if(el.dataset.act==='pick')e.stopPropagation();else if(el.tagName!=='INPUT'&&el.tagName!=='A')e.preventDefault();
+  if(E.open&&el.tagName==='BUTTON')el.blur();   // иначе пробел/Enter повторно «нажмут» кнопку
+  Promise.resolve().then(()=>actions[el.dataset.act](el,e)).catch(fail);
+});
+document.addEventListener('change',e=>{
+  const kind=e.target.dataset.change;if(!kind)return;
+  if(kind==='target'){updateTrainForm();return;}
+  if(kind==='vTask'){const [shapes,contours]=shapeStats();$('#vTaskHint').textContent=taskHint(e.target.value,contours,shapes);return;}
+  S.filter[{fState:'state',fCls:'cls',fBatch:'batch'}[kind]]=e.target.value;S.limit=60;render();
+});
+$('#modal').addEventListener('mousedown',e=>{if(e.target.id==='modal')closeModal();});
+
+/* ---------- фоновый опрос ---------- */
+async function poll(){
+  try{
+    const before=S.status,now=await api('status');S.status=now;renderChips();
+    const wasRecording=before.recording&&before.recording.active,recording=now.recording&&now.recording.active;
+    if(S.project&&(recording||wasRecording)&&now.recording.project===pid()){
+      if(wasRecording&&!recording||recording&&S.route.tab==='upload'){S.images=await api('projects/'+pid()+'/images');}
+      if(S.route.tab==='upload'&&!E.open)renderRecord();
+      if(wasRecording&&!recording){S.info=await api('info');if(S.route.tab!=='upload'&&!E.open)render();}
+    }
+    if(!!before.job!==!!now.job&&S.project&&S.route.tab==='train'&&!now.job){await reloadProject(false);render();}
+    else if(S.route.tab==='train'&&!E.open)await refreshJob(false);
+  }catch(e){}
+  setTimeout(poll,1500);
+}
+window.addEventListener('hashchange',navigate);
+(async()=>{
+  try{S.info=await api('info');S.status=await api('status');}catch(e){fail(e);}
+  S.lang=localStorage.getItem('trainLang')||(S.info.language==='en'?'en':'ru');
+  await navigate();poll();
+})();
+</script></body></html>

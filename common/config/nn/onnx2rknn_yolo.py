@@ -8,6 +8,8 @@ Run inside the RKNN Toolkit 1.6.1 environment:
 The exported model must return decoded boxes in one tensor:
   YOLOv8/11: [1, 4 + classes, predictions]
   YOLOv5:    [1, predictions, 5 + classes]
+Segmentation models (YOLOv8/11-seg) add 32 mask coefficients per prediction
+and a second tensor with mask prototypes [1, 32, size/4, size/4].
 
 dataset.txt contains one calibration image path per line. The application sends
 uint8 RGB NHWC input; normalization by 255 is embedded into the RKNN model.
@@ -85,8 +87,9 @@ def main():
                                   dtype=np.uint8)
         outputs = rknn.inference(inputs=[image])
         print("simulator output shapes:", [item.shape for item in outputs])
-        if len(outputs) != 1:
-            sys.exit("SeeSharp RKNN YOLO requires exactly one output tensor")
+        if len(outputs) not in (1, 2):
+            sys.exit("SeeSharp RKNN YOLO requires one output tensor (detection) "
+                     "or two (segmentation: predictions + mask prototypes)")
     rknn.release()
 
 

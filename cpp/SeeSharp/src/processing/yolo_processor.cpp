@@ -6,6 +6,8 @@
 
 #include <opencv2/imgproc.hpp>
 
+#include "processing/yolo_mask.hpp"
+
 YoloProcessor::YoloProcessor(const YoloParams& params) : params_(params)
 {
     if (!params_.classNamesFile.empty())
@@ -23,6 +25,8 @@ YoloProcessor::YoloProcessor(const YoloParams& params) : params_(params)
     net_ = cv::dnn::readNetFromONNX(params_.modelOnnx);
     if (net_.empty())
         throw std::runtime_error("YoloProcessor: can't load " + params_.modelOnnx);
+    // Модель сегментации (YOLO-seg) имеет второй выход — прототипы масок
+    outputNames_ = net_.getUnconnectedOutLayersNames();
 }
 
 std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& frame)
@@ -43,8 +47,18 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& fr
     net_.setInput(cv::dnn::blobFromImage(letterbox, 1.0 / 255.0,
                                          {params_.inputWidth, params_.inputHeight},
                                          cv::Scalar(), true, false));
-    cv::Mat output = net_.forward();
-    if (output.dims != 3)
+    std::vector<cv::Mat> outputs;
+    net_.forward(outputs, outputNames_);
+    cv::Mat output;                      // [1, A, N] или [1, N, A]
+    cv::Mat prototypes;                  // [1, K, maskH, maskW] — только YOLO-seg
+    for (const cv::Mat& tensor : outputs)
+    {
+        if (tensor.dims == 3 && output.empty())
+            output = tensor;
+        else if (tensor.dims == 4 && prototypes.empty())
+            prototypes = tensor;
+    }
+    if (output.empty())
         throw std::runtime_error("YoloProcessor: expected a 3D detection tensor");
 
     const int first = output.size[1];
@@ -52,7 +66,9 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& fr
     const bool channelsFirst = first < second;
     const int attributes = channelsFirst ? first : second;
     const int predictions = channelsFirst ? second : first;
-    if (attributes < 5)
+    const int maskCount = prototypes.empty() ? 0 : prototypes.size[1];
+    const int classCount = attributes - 4 - maskCount;
+    if (classCount < 1)
         throw std::runtime_error("YoloProcessor: invalid output attributes");
     if (channelsFirst)
     {
@@ -70,10 +86,11 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& fr
     std::vector<cv::Rect> boxes;
     std::vector<float> scores;
     std::vector<int> classIds;
+    std::vector<int> rows;               // строка предсказания: коэффициенты маски
     for (int row = 0; row < output.rows; ++row)
     {
         const float* values = output.ptr<float>(row);
-        cv::Mat classScores(1, attributes - 4, CV_32F,
+        cv::Mat classScores(1, classCount, CV_32F,
                             const_cast<float*>(values + 4));
         cv::Point classIdPoint;
         double score;
@@ -92,7 +109,15 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& fr
         boxes.push_back(box);
         scores.push_back(static_cast<float>(score));
         classIds.push_back(classIdPoint.x);
+        rows.push_back(row);
     }
+
+    cv::Mat prototypeMatrix;             // K x (maskH*maskW)
+    if (maskCount > 0)
+        prototypeMatrix = cv::Mat(maskCount, prototypes.size[2] * prototypes.size[3],
+                                  CV_32F, prototypes.ptr<float>());
+    const YoloLetterbox geometry{params_.inputWidth, params_.inputHeight, scale,
+                                 padX, padY};
 
     std::vector<int> kept;
     cv::dnn::NMSBoxes(boxes, scores, params_.confidenceThreshold,
@@ -107,10 +132,19 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& fr
                                       : "class" + std::to_string(classId);
         const std::string text = label + " " +
                                  cv::format("%.2f", scores[index]);
-        cv::rectangle(result, box, cv::Scalar(0, 220, 0), 2);
-        cv::putText(result, text, {box.x, std::max(18, box.y)},
-                    cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(0, 220, 0), 2);
         BlobMetaData metadataItem;
+        cv::Scalar color(0, 220, 0);
+        if (maskCount > 0)
+        {
+            color = yoloMaskColor(classId);
+            const float* coefficients = output.ptr<float>(rows[index]) + 4 + classCount;
+            metadataItem.points = drawYoloMask(prototypeMatrix, prototypes.size[2],
+                                               prototypes.size[3], coefficients, box,
+                                               geometry, color, result);
+        }
+        cv::rectangle(result, box, color, maskCount > 0 ? 1 : 2);
+        cv::putText(result, text, {box.x, std::max(18, box.y)},
+                    cv::FONT_HERSHEY_SIMPLEX, 0.55, color, 2);
         metadataItem.id = classId;
         metadataItem.center = {box.x + box.width * 0.5f,
                                box.y + box.height * 0.5f};

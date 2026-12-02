@@ -27,6 +27,15 @@ sw/
   движков. Менять — только синхронно.
 * Прод-цель — C++ на модуле (см. `board/mtv3-rv1126/README.md`);
   python-ветка на модуль не ставится (python в buildroot не собирается).
+
+# Обучение нейросети
+
+Веб-интерфейс `http://<ip>:8081/train` (Roboflow-подобный): запись входного
+видеопотока → разметка → версии датасета → обучение на устройстве или на
+внешнем сервере (`common/nn/train_server.py`) → развёртывание модели.
+Руководство: `docs/TRAINING_UI_GUIDE_RU.md`. Страница — `cpp/SeeSharp/web/training.html`
+(встраивается в бинарник), сервис — `cpp/SeeSharp/src/training/`.
+
 # Host UI test
 
 The CM5 web interface and detector configuration can be tested without target

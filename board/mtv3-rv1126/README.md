@@ -61,6 +61,12 @@ DNN на модуле. Поддерживается одна выходная т
 * YOLOv5: `[1, predictions, 5 + classes]`, `output_layout` =
   `predictions_first`, `output_has_objectness` = `true`.
 
+Сегментация (YOLOv8/11-seg): два выхода — `[1, 4 + classes + 32, predictions]`
+и прототипы масок `[1, 32, H/4, W/4]`; в конфигурации
+`object_detection.mask_coefficients` = 32 и `output_attributes` =
+`4 + classes + 32`. Порядок выходов не важен: прототипы опознаются по числу
+элементов. Контур маски передаётся в поле `contour` JSON-метаданных.
+
 Конвертация выполняется в окружении RKNN Toolkit 1.6.1:
 
 ```sh

@@ -11,6 +11,8 @@
 #include <opencv2/imgproc.hpp>
 #include <rknn_api.h>
 
+#include "processing/yolo_mask.hpp"
+
 namespace
 {
 float intersectionOverUnion(const cv::Rect& first, const cv::Rect& second)
@@ -72,14 +74,20 @@ RknnYoloProcessor::RknnYoloProcessor(const YoloParams& params) : params_(params)
                 params_.classNames.push_back(label);
     }
     params_.maxObjects = std::max(1, std::min(params_.maxObjects, 100));
-    const int minimumAttributes = params_.outputHasObjectness ? 6 : 5;
+    params_.maskCoefficients = std::max(0, params_.maskCoefficients);
+    const int minimumAttributes =
+        (params_.outputHasObjectness ? 6 : 5) + params_.maskCoefficients;
     if (params_.outputAttributes < minimumAttributes)
         throw std::runtime_error("RknnYoloProcessor: too few output attributes");
     if (params_.outputLayout != "channels_first" &&
         params_.outputLayout != "predictions_first")
         throw std::runtime_error("RknnYoloProcessor: unsupported output_layout");
     if (!loadModel())
-        throw std::runtime_error("RknnYoloProcessor: can't load " + params_.modelRknn);
+        throw std::runtime_error(
+            "RknnYoloProcessor: can't load " + params_.modelRknn +
+            (params_.maskCoefficients > 0
+                 ? " (segmentation: expected predictions + mask prototypes outputs)"
+                 : " (detection: expected one output tensor)"));
 }
 
 RknnYoloProcessor::~RknnYoloProcessor()
@@ -112,33 +120,55 @@ bool RknnYoloProcessor::loadModel()
         return false;
     context_ = context;
 
+    const auto fail = [&] {
+        rknn_destroy(context);
+        context_ = 0;
+        return false;
+    };
+    const bool segmentation = params_.maskCoefficients > 0;
     rknn_input_output_num io{};
     if (rknn_query(context, RKNN_QUERY_IN_OUT_NUM, &io, sizeof(io)) != RKNN_SUCC ||
-        io.n_input != 1 || io.n_output != 1)
+        io.n_input != 1 || io.n_output != (segmentation ? 2u : 1u))
+        return fail();
+    outputCount_ = io.n_output;
+
+    // Прототипы масок YOLO-seg: [1, K, H/4, W/4]. Выход опознаётся по числу
+    // элементов — порядок выходов и запись dims в RKNN Toolkit 1.x не
+    // гарантированы.
+    maskHeight_ = params_.inputHeight / 4;
+    maskWidth_ = params_.inputWidth / 4;
+    const uint32_t prototypeElements = static_cast<uint32_t>(
+        params_.maskCoefficients * maskHeight_ * maskWidth_);
+    bool prototypesFound = false;
+    uint32_t predictionElements = 0;
+    for (uint32_t index = 0; index < io.n_output; ++index)
     {
-        rknn_destroy(context);
-        context_ = 0;
-        return false;
+        rknn_tensor_attr output{};
+        output.index = index;
+        if (rknn_query(context, RKNN_QUERY_OUTPUT_ATTR, &output, sizeof(output)) !=
+            RKNN_SUCC)
+            return fail();
+        if (segmentation && !prototypesFound && output.n_elems == prototypeElements)
+        {
+            prototypesFound = true;
+            prototypeOutput_ = index;
+            prototypesChannelsLast_ = output.fmt == RKNN_TENSOR_NHWC;
+        }
+        else
+        {
+            predictionOutput_ = index;
+            predictionElements = output.n_elems;
+        }
     }
-    rknn_tensor_attr output{};
-    output.index = 0;
-    if (rknn_query(context, RKNN_QUERY_OUTPUT_ATTR, &output, sizeof(output)) != RKNN_SUCC)
-    {
-        rknn_destroy(context);
-        context_ = 0;
-        return false;
-    }
-    outputElements_ = output.n_elems;
-    if (outputElements_ < static_cast<uint32_t>(params_.outputAttributes))
-    {
-        rknn_destroy(context);
-        context_ = 0;
-        return false;
-    }
+    if (segmentation && !prototypesFound)
+        return fail();
+    if (predictionElements < static_cast<uint32_t>(params_.outputAttributes))
+        return fail();
     return true;
 }
 
-std::vector<float> RknnYoloProcessor::infer(const cv::Mat& rgb)
+bool RknnYoloProcessor::infer(const cv::Mat& rgb, std::vector<float>& predictions,
+                              std::vector<float>& prototypes)
 {
     rknn_input input{};
     input.index = 0;
@@ -148,19 +178,26 @@ std::vector<float> RknnYoloProcessor::infer(const cv::Mat& rgb)
     input.buf = const_cast<uint8_t*>(rgb.ptr<uint8_t>());
     if (rknn_inputs_set(static_cast<rknn_context>(context_), 1, &input) != RKNN_SUCC ||
         rknn_run(static_cast<rknn_context>(context_), nullptr) != RKNN_SUCC)
-        return {};
+        return false;
 
-    rknn_output output{};
-    output.index = 0;
-    output.want_float = 1;
-    if (rknn_outputs_get(static_cast<rknn_context>(context_), 1, &output, nullptr) !=
-        RKNN_SUCC)
-        return {};
-    const float* values = static_cast<const float*>(output.buf);
-    const size_t count = output.size / sizeof(float);
-    std::vector<float> result(values, values + count);
-    rknn_outputs_release(static_cast<rknn_context>(context_), 1, &output);
-    return result;
+    rknn_output outputs[2]{};
+    for (uint32_t index = 0; index < outputCount_; ++index)
+    {
+        outputs[index].index = index;
+        outputs[index].want_float = 1;   // деквантование выполняет librknn_api
+    }
+    if (rknn_outputs_get(static_cast<rknn_context>(context_), outputCount_, outputs,
+                         nullptr) != RKNN_SUCC)
+        return false;
+    const auto copy = [&](uint32_t index, std::vector<float>& target) {
+        const float* values = static_cast<const float*>(outputs[index].buf);
+        target.assign(values, values + outputs[index].size / sizeof(float));
+    };
+    copy(predictionOutput_, predictions);
+    if (outputCount_ > 1)
+        copy(prototypeOutput_, prototypes);
+    rknn_outputs_release(static_cast<rknn_context>(context_), outputCount_, outputs);
+    return true;
 }
 
 std::pair<cv::Mat, std::vector<BlobMetaData>> RknnYoloProcessor::process(cv::Mat& frame)
@@ -178,10 +215,30 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> RknnYoloProcessor::process(cv::Mat
     resized.copyTo(letterbox(cv::Rect(padX, padY, resizedWidth, resizedHeight)));
     cv::cvtColor(letterbox, letterbox, cv::COLOR_BGR2RGB);
 
-    const std::vector<float> output = infer(letterbox);
+    std::vector<float> output;
+    std::vector<float> prototypeValues;
     const int attributes = params_.outputAttributes;
-    if (output.empty() || output.size() % static_cast<size_t>(attributes) != 0)
+    if (!infer(letterbox, output, prototypeValues) || output.empty() ||
+        output.size() % static_cast<size_t>(attributes) != 0)
         throw std::runtime_error("RknnYoloProcessor: unexpected output tensor size");
+    const int maskCount = params_.maskCoefficients;
+    const int classEnd = attributes - maskCount;     // дальше — коэффициенты маски
+    cv::Mat prototypes;                              // K x (maskH*maskW)
+    if (maskCount > 0)
+    {
+        const size_t cells = static_cast<size_t>(maskHeight_) * maskWidth_;
+        if (prototypeValues.size() != cells * maskCount)
+            throw std::runtime_error("RknnYoloProcessor: unexpected prototype tensor size");
+        if (prototypesChannelsLast_)
+        {
+            // NHWC [H*W, K] -> [K, H*W]
+            cv::transpose(cv::Mat(static_cast<int>(cells), maskCount, CV_32F,
+                                  prototypeValues.data()), prototypes);
+        }
+        else
+            prototypes = cv::Mat(maskCount, static_cast<int>(cells), CV_32F,
+                                 prototypeValues.data());
+    }
     const int predictions = static_cast<int>(output.size() / attributes);
     auto value = [&](int prediction, int attribute) -> float {
         if (params_.outputLayout == "channels_first")
@@ -192,6 +249,7 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> RknnYoloProcessor::process(cv::Mat
     std::vector<cv::Rect> boxes;
     std::vector<float> scores;
     std::vector<int> classIds;
+    std::vector<int> sources;            // номер предсказания: коэффициенты маски
     for (int prediction = 0; prediction < predictions; ++prediction)
     {
         const int classOffset = params_.outputHasObjectness ? 5 : 4;
@@ -199,7 +257,7 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> RknnYoloProcessor::process(cv::Mat
                                      ? value(prediction, 4) : 1.0f;
         int classId = 0;
         float score = value(prediction, classOffset) * objectness;
-        for (int attribute = classOffset + 1; attribute < attributes; ++attribute)
+        for (int attribute = classOffset + 1; attribute < classEnd; ++attribute)
         {
             const float candidate = value(prediction, attribute) * objectness;
             if (candidate > score)
@@ -223,8 +281,11 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> RknnYoloProcessor::process(cv::Mat
             boxes.push_back(box);
             scores.push_back(score);
             classIds.push_back(classId);
+            sources.push_back(prediction);
         }
     }
+    const YoloLetterbox geometry{params_.inputWidth, params_.inputHeight, scale,
+                                 padX, padY};
 
     const std::vector<int> kept = nonMaximumSuppression(
         boxes, scores, classIds, params_.nmsThreshold, params_.maxObjects);
@@ -236,11 +297,21 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> RknnYoloProcessor::process(cv::Mat
         const std::string label = classId < static_cast<int>(params_.classNames.size())
                                       ? params_.classNames[classId]
                                       : "class" + std::to_string(classId);
-        cv::rectangle(result, box, cv::Scalar(0, 220, 0), 2);
+        BlobMetaData item;
+        cv::Scalar color(0, 220, 0);
+        if (maskCount > 0)
+        {
+            color = yoloMaskColor(classId);
+            std::vector<float> coefficients(static_cast<size_t>(maskCount));
+            for (int mask = 0; mask < maskCount; ++mask)
+                coefficients[mask] = value(sources[index], classEnd + mask);
+            item.points = drawYoloMask(prototypes, maskHeight_, maskWidth_,
+                                       coefficients.data(), box, geometry, color, result);
+        }
+        cv::rectangle(result, box, color, maskCount > 0 ? 1 : 2);
         cv::putText(result, label + " " + cv::format("%.2f", scores[index]),
                     {box.x, std::max(18, box.y)}, cv::FONT_HERSHEY_SIMPLEX,
-                    0.55, cv::Scalar(0, 220, 0), 2);
-        BlobMetaData item;
+                    0.55, color, 2);
         item.id = classId;
         item.center = {box.x + box.width * 0.5f, box.y + box.height * 0.5f};
         item.area = scores[index];

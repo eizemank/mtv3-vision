@@ -19,6 +19,7 @@ struct YoloParams
     std::string outputLayout = "channels_first";
     int outputAttributes = 84;
     bool outputHasObjectness = false;
+    int maskCoefficients = 0;            // YOLO-seg: 32; 0 — модель детекции
 };
 
 inline void from_json(const nlohmann::json& json, YoloParams& params)
@@ -35,4 +36,5 @@ inline void from_json(const nlohmann::json& json, YoloParams& params)
     params.outputLayout = json.value("output_layout", "channels_first");
     params.outputAttributes = json.value("output_attributes", 84);
     params.outputHasObjectness = json.value("output_has_objectness", false);
+    params.maskCoefficients = json.value("mask_coefficients", 0);
 }

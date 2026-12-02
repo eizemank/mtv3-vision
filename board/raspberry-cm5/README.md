@@ -141,9 +141,16 @@ Circle size is controlled by `circle_detection.min_radius`/`max_radius`.
 Line detection supports length/gap, Canny contrast thresholds, angle range,
 normalized ROI (`roi_x`, `roi_y`, `roi_width`, `roi_height`) and `max_lines`.
 
-Neural-network training is deliberately offline. Configure `training.data_yaml`,
-`base_model`, `epochs`, `image_size` and `output_onnx`, install `ultralytics`,
-then run:
+Neural-network training is available from the web UI at
+`http://<ip>:8081/train`: record the camera stream, annotate frames, generate a
+dataset version, train on the CM5 or on an external server and deploy the
+model. See [`docs/TRAINING_UI_GUIDE_RU.md`](../../docs/TRAINING_UI_GUIDE_RU.md).
+On-device training needs `pip install ultralytics` and `train_dataset.py`
+(copied to the build directory by CMake) next to `config.json`.
+
+A prepared Ultralytics dataset can still be trained from the command line.
+Configure `training.data_yaml`, `base_model`, `epochs`, `image_size` and
+`output_onnx`, install `ultralytics`, then run:
 
 ```bash
 python3 board/raspberry-cm5/train_yolo.py build-cm5/config.json

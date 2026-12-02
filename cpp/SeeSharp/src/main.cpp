@@ -28,6 +28,7 @@
 #endif
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5) || defined(HOST_WEB_UI)
 #include "transport/transport_manager.hpp"
+#include "training/training_service.hpp"
 #endif
 
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5) || defined(HOST_WEB_UI)
@@ -117,6 +118,8 @@ static std::atomic<int> gPreviewClients{0};
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)
 static std::unique_ptr<SystemAdmin> gSystemAdmin;
 #endif
+// режим обучения нейросети: страница /train и API /train/api/*
+static std::unique_ptr<TrainingService> gTraining;
 
 static void configurePreview(const nlohmann::json& config)
 {
@@ -269,6 +272,7 @@ static std::string saveConfigAtomic(const nlohmann::json& j)
 //   GET  /config      — текущий config.json
 //   POST /config      — сохранить config.json (валидация json; применит вахтёр)
 //   GET  /mode/<имя>  — быстрое переключение processing_mode
+//   GET  /train       — режим обучения нейросети (TrainingService)
 static const char kPage[] = R"HTML(<!doctype html><html><head><meta charset="utf-8">
 <title>SeeSharp vision</title><style>
 body{font-family:sans-serif;background:#111;color:#eee;margin:12px;max-width:1100px}
@@ -296,7 +300,7 @@ details details>summary{font-weight:normal;color:#9bd}
 .linkedRow{display:flex;align-items:center;gap:6px;margin-top:5px}.linkedRow span{color:#9bd}.danger{color:#fbb;border-color:#744}
 .swatch{display:inline-block;width:16px;height:16px;border:1px solid #888;vertical-align:middle;margin-right:5px}
 </style></head><body>
-<h3 id="appTitle">SeeSharp vision</h3><label><span id="languageLabel">Language</span> <select id="language" onchange="setLanguage(this.value)"><option value="ru">Русский</option><option value="en">English</option></select></label>
+<h3 id="appTitle">SeeSharp vision</h3><a id="trainLink" href="/train" style="float:right;color:#c9a7ff;border:1px solid #6d4bb0;padding:6px 12px;text-decoration:none">Обучение нейросети →</a><label><span id="languageLabel">Language</span> <select id="language" onchange="setLanguage(this.value)"><option value="ru">Русский</option><option value="en">English</option></select></label>
 <div class="streams"><div><h4 id="sourceTitle">Source</h4><div class="selectFrame"><img id="src" alt="source is not ready"><canvas id="selection"></canvas></div></div>
 <div><h4 id="resultTitle">Detection result</h4><img id="v" alt="result is not ready"></div></div><br>
 <div class="blobSampler" id="blobSampler"><span id="blobPatternLabel">Blob pattern index</span><input id="blobPattern" type="number" min="0" value="0">
@@ -345,13 +349,13 @@ details details>summary{font-weight:normal;color:#9bd}
 const modes=['off','aruco_detection','object_detection','blob_detection','line_detection','circle_detection'];
 let language='ru';
 const uiText={
-  ru:{language:'Язык',source:'Исходное видео',result:'Результат детекции',blobPattern:'Номер цветового шаблона',configureBlob:'Настроить blob по выделенному контуру',selectHint:'Удерживая кнопку, обведите контур объекта',parameters:'Параметры',parametersHint:'(активный алгоритм и общие настройки)',showAll:'показать все разделы',raw:'редактировать JSON',detectorTab:'Параметры детектора',generalTab:'Общие параметры',uartTab:'Метаданные UART',apply:'Применить',save:'Сохранить',revert:'Откатить',linkedEditor:'Редактор связанного объекта',components:'Количество blobs в связанном объекте',selectVideo:'Выбрать на видео',remove:'Удалить',drawLink:'Провести связь на видео',manualLink:'Добавить связь вручную',base:'базовый',baseLink:'Базовая связь',admin:'Системное администрирование'},
-  en:{language:'Language',source:'Source video',result:'Detection result',blobPattern:'Blob pattern index',configureBlob:'Configure blob from selected contour',selectHint:'Hold the pointer and trace the object contour',parameters:'Parameters',parametersHint:'(active detector and general settings)',showAll:'show all sections',raw:'edit JSON',detectorTab:'Detector parameters',generalTab:'General parameters',uartTab:'UART metadata',apply:'Apply',save:'Save',revert:'Revert',linkedEditor:'Linked blob object editor',components:'Number of blobs in linked object',selectVideo:'Select on video',remove:'Remove',drawLink:'Draw link on video',manualLink:'Add link manually',base:'base',baseLink:'Base link',admin:'System administration'}
+  ru:{language:'Язык',source:'Исходное видео',result:'Результат детекции',blobPattern:'Номер цветового шаблона',configureBlob:'Настроить blob по выделенному контуру',selectHint:'Удерживая кнопку, обведите контур объекта',parameters:'Параметры',parametersHint:'(активный алгоритм и общие настройки)',showAll:'показать все разделы',raw:'редактировать JSON',detectorTab:'Параметры детектора',generalTab:'Общие параметры',uartTab:'Метаданные UART',apply:'Применить',save:'Сохранить',revert:'Откатить',linkedEditor:'Редактор связанного объекта',components:'Количество blobs в связанном объекте',selectVideo:'Выбрать на видео',remove:'Удалить',drawLink:'Провести связь на видео',manualLink:'Добавить связь вручную',base:'базовый',baseLink:'Базовая связь',admin:'Системное администрирование',train:'Обучение нейросети →'},
+  en:{language:'Language',source:'Source video',result:'Detection result',blobPattern:'Blob pattern index',configureBlob:'Configure blob from selected contour',selectHint:'Hold the pointer and trace the object contour',parameters:'Parameters',parametersHint:'(active detector and general settings)',showAll:'show all sections',raw:'edit JSON',detectorTab:'Detector parameters',generalTab:'General parameters',uartTab:'UART metadata',apply:'Apply',save:'Save',revert:'Revert',linkedEditor:'Linked blob object editor',components:'Number of blobs in linked object',selectVideo:'Select on video',remove:'Remove',drawLink:'Draw link on video',manualLink:'Add link manually',base:'base',baseLink:'Base link',admin:'System administration',train:'Model training →'}
 };
 const modeNames={ru:{off:'Выключено',aruco_detection:'ArUco-маркеры',object_detection:'Объекты YOLO',blob_detection:'Цветовые blobs',line_detection:'Линии',circle_detection:'Окружности'},en:{off:'Off',aruco_detection:'ArUco detection',object_detection:'Object detection',blob_detection:'Blob detection',line_detection:'Line detection',circle_detection:'Circle detection'}};
 function tr(key){return (uiText[language]||uiText.en)[key]||key;}
 function applyLocalization(){
-  const values={languageLabel:tr('language'),sourceTitle:tr('source'),resultTitle:tr('result'),blobPatternLabel:tr('blobPattern'),configureBlobButton:tr('configureBlob'),blobSelectionHint:tr('selectHint'),parametersTitle:tr('parameters'),parametersHint:tr('parametersHint'),showAllLabel:tr('showAll'),rawLabel:tr('raw'),detectorTab:tr('detectorTab'),generalTab:tr('generalTab'),uartTab:tr('uartTab'),applyButton:tr('apply'),saveButton:tr('save'),revertButton:tr('revert'),adminTitle:tr('admin')};
+  const values={languageLabel:tr('language'),sourceTitle:tr('source'),resultTitle:tr('result'),blobPatternLabel:tr('blobPattern'),configureBlobButton:tr('configureBlob'),blobSelectionHint:tr('selectHint'),parametersTitle:tr('parameters'),parametersHint:tr('parametersHint'),showAllLabel:tr('showAll'),rawLabel:tr('raw'),detectorTab:tr('detectorTab'),generalTab:tr('generalTab'),uartTab:tr('uartTab'),applyButton:tr('apply'),saveButton:tr('save'),revertButton:tr('revert'),adminTitle:tr('admin'),trainLink:tr('train')};
   Object.entries(values).forEach(([id,value])=>{const element=document.getElementById(id);if(element)element.textContent=value;});
   document.getElementById('language').value=language;
   [...document.getElementById('modes').children].forEach(button=>button.textContent=(modeNames[language]||modeNames.en)[button.dataset.m]||button.dataset.m);
@@ -873,6 +877,13 @@ static void controlServer(int port)
                 break;
         }
 
+        if (gTraining && TrainingService::matches(req))
+        {
+            gTraining->handle(req, bodyStart, c);
+            close(c);
+            return;
+        }
+
         char mode[64] = {0};
         bool isApply = req.compare(0, 12, "POST /apply ") == 0;
         bool isSave = req.compare(0, 13, "POST /config ") == 0;
@@ -1180,6 +1191,8 @@ int main(int argc, char** argv)
     Pipeline pipeline(source, manager, [&](const ProcessedItem& item) {
         ++frames;
         updatePreview(item.frame, item.result);
+        if (gTraining)
+            gTraining->onFrame(item.frame);
         if (!item.metadata.empty() && frames % 10 == 0)
         {
             std::cout << "det f" << frames << ":";
@@ -1296,6 +1309,39 @@ int main(int argc, char** argv)
             }
         });
 #endif
+
+    // Режим обучения: запись кадров, датасеты, запуск обучения, развёртывание
+    try
+    {
+#if defined(MTV3_BOARD)
+        const char* board = "mtv3";
+#elif defined(RASPBERRY_CM5)
+        const char* board = "cm5";
+#else
+        const char* board = "host";
+#endif
+        gTraining = std::make_unique<TrainingService>(
+            reader.getRawConfig(), gConfigPath, board,
+            [](const std::function<void(nlohmann::json&)>& edit) -> std::string {
+                try
+                {
+                    std::ifstream input(gConfigPath);
+                    nlohmann::json config;
+                    input >> config;
+                    edit(config);
+                    const std::string error = gApply ? gApply(config) : "not ready";
+                    return error.empty() ? saveConfigAtomic(config) : error;
+                }
+                catch (const std::exception& error)
+                {
+                    return error.what();
+                }
+            });
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "training UI disabled: " << error.what() << std::endl;
+    }
 
     // Вахтёр: правка config.json руками/по сети применяется без рестарта
     std::atomic<bool> ctlRun{true};
