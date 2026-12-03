@@ -61,10 +61,21 @@ inline void from_json(const nlohmann::json& j, OneColorBlobParams& p)
     p.maxVertices = j.value("max_vertices", 0);
     p.polygonApproximation = j.value("polygon_approximation", 0.02);
 
-    auto lower = j["lower_range"];
-    auto upper = j["upper_range"];
-    p.lowerRange = cv::Scalar(lower[0], lower[1], lower[2]);
-    p.upperRange = cv::Scalar(upper[0], upper[1], upper[2]);
+    p.colorModel = blob_color::parse(j.value("color_model", std::string("YCrCb")));
+    const auto& lower = j.at("lower_range");
+    const auto& upper = j.at("upper_range");
+    const int count = blob_color::channels(p.colorModel);
+    if (!lower.is_array() || !upper.is_array() || lower.size() != count || upper.size() != count)
+        throw std::invalid_argument("Blob color range channel count does not match color_model");
+    p.lowerRange = p.upperRange = cv::Scalar(0,0,0,0);
+    for (int i=0;i<count;++i) {
+        const double lo=lower.at(i).get<double>(), hi=upper.at(i).get<double>();
+        const double max=blob_color::maximum(p.colorModel,i);
+        if (!std::isfinite(lo)||!std::isfinite(hi)||lo<0||hi<0||lo>max||hi>max||
+            (lo>hi && !(i==0 && blob_color::hueModel(p.colorModel))))
+            throw std::invalid_argument("Invalid blob color channel interval");
+        p.lowerRange[i]=lo;p.upperRange[i]=hi;
+    }
 }
 
 inline void from_json(const nlohmann::json& j, MultiColorBlobParams& p)
@@ -98,7 +109,7 @@ inline void from_json(const nlohmann::json& j, LineParams& p)
 
     j.at(ConfigKeys::HOUGH_RHO).get_to(p.rho);
     j.at(ConfigKeys::HOUGH_THETA).get_to(p.theta);
-    j.at(ConfigKeys::HOUGH_THETA).get_to(p.threshold);
+    j.at(ConfigKeys::HOUGH_THRESHOLD).get_to(p.threshold);
     j.at(ConfigKeys::HOUGH_MIN_LINE_LENGTH).get_to(p.minLineLength);
     j.at(ConfigKeys::HOUGH_MAX_LINE_GAP).get_to(p.maxLineGap);
     p.minAngle = j.value("min_angle", -180.0);
@@ -108,6 +119,24 @@ inline void from_json(const nlohmann::json& j, LineParams& p)
     p.roiWidth = j.value("roi_width", 1.0);
     p.roiHeight = j.value("roi_height", 1.0);
     p.maxLines = j.value("max_lines", 100);
+
+    // cv::Canny / cv::HoughLinesP проверяют аргументы через CV_Assert и
+    // бросают исключение из потока обработки кадров -> падение процесса.
+    // Проверяем здесь, чтобы /apply вернул понятную ошибку, а старый
+    // процессор остался работать.
+    if (p.apertureSize != 3 && p.apertureSize != 5 && p.apertureSize != 7)
+        throw std::invalid_argument(
+            "line_detection.canny_aperture_size must be 3, 5 or 7");
+    if (!(p.rho > 0.0) || !(p.theta > 0.0))
+        throw std::invalid_argument(
+            "line_detection.hough_rho and hough_theta must be positive");
+    if (p.threshold < 1)
+        throw std::invalid_argument(
+            "line_detection.hough_threshold must be at least 1");
+    if (p.roiWidth <= 0.0 || p.roiHeight <= 0.0 || p.roiX < 0.0 || p.roiY < 0.0 ||
+        p.roiX >= 1.0 || p.roiY >= 1.0 || p.roiWidth > 1.0 || p.roiHeight > 1.0)
+        throw std::invalid_argument(
+            "line_detection.roi_* must be fractions of the frame: x,y in [0,1), width,height in (0,1]");
 }
 
 inline void from_json(const nlohmann::json& j, CircleParams& p)

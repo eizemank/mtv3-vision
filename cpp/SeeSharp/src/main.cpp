@@ -22,6 +22,7 @@
 #include "pipeline/pipeline.hpp"
 #include "processing/processing_manager.hpp"
 #include "transport/uart_rx_log.hpp"
+#include "transport/uart_tx_log.hpp"
 
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)
 #include "system/system_admin.hpp"
@@ -29,20 +30,18 @@
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5) || defined(HOST_WEB_UI)
 #include "transport/transport_manager.hpp"
 #include "training/training_service.hpp"
+#include "diagnostics/self_test.hpp"
 #endif
 
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5) || defined(HOST_WEB_UI)
+#include "platform/socket.hpp"
 #ifndef _WIN32
-#include <arpa/inet.h>
 #include <fcntl.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/time.h>
 #include <unistd.h>
 #endif
 
 #include <atomic>
+#include <cstdio>
 #include <condition_variable>
 #include <fstream>
 #include <functional>
@@ -66,38 +65,86 @@
 // путь к конфигу (--config); по умолчанию рядом с бинарником (cwd)
 static std::string gConfigPath = "config.json";
 
-static nlohmann::json runtimeConfig(nlohmann::json config)
+// Каталог конфига: относительные пути моделей/датасетов считаются от него
+static std::filesystem::path configDirectory()
 {
-    auto objectDetection = config.find("object_detection");
-    if (objectDetection == config.end() || !objectDetection->is_object())
-        return config;
-
     std::error_code error;
     std::filesystem::path configPath = std::filesystem::absolute(gConfigPath, error);
     if (error)
         configPath = gConfigPath;
-    const std::filesystem::path configDirectory = configPath.parent_path();
-    for (const char* key : {"model_onnx", "model_rknn", "class_names_file"})
+    return configPath.parent_path();
+}
+
+static nlohmann::json runtimeConfig(nlohmann::json config)
+{
+    const std::filesystem::path directory = configDirectory();
+    for (const char* section : {"object_detection", "classification"})
     {
-        auto value = objectDetection->find(key);
-        if (value == objectDetection->end() || !value->is_string())
+        auto params = config.find(section);
+        if (params == config.end() || !params->is_object())
             continue;
-        std::filesystem::path path = value->get<std::string>();
-        if (!path.empty() && path.is_relative())
-            *value = (configDirectory / path).lexically_normal().string();
+        for (const char* key : {"model_onnx", "model_rknn", "class_names_file"})
+        {
+            auto value = params->find(key);
+            if (value == params->end() || !value->is_string())
+                continue;
+            std::filesystem::path path = value->get<std::string>();
+            if (!path.empty() && path.is_relative())
+                *value = (directory / path).lexically_normal().string();
+        }
     }
     return config;
 }
 
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5) || defined(HOST_WEB_UI)
-static time_t cfgMtime(const char* path)
+// Время изменения файла в тиках файловой системы (0 — файла нет)
+static int64_t cfgMtime(const std::string& path)
 {
-    struct stat st{};
-    return stat(path, &st) ? 0 : st.st_mtime;
+    std::error_code error;
+    const auto time = std::filesystem::last_write_time(path, error);
+    return error ? 0 : static_cast<int64_t>(time.time_since_epoch().count());
 }
 
 // применение конфига к живому конвейеру (ставится в main); "" = успех
 static std::function<std::string(const nlohmann::json&)> gApply;
+
+// Транспорты пересоздаются при смене секции transports (web UI, вахтёр).
+// Пересоздаёт отдельный поток: gApply зовёт и рабочий поток DXL (смена
+// детектора контроллером), а он не может уничтожить сам себя.
+static std::mutex gTransportsMutex;
+static std::condition_variable gTransportsChanged;
+static std::shared_ptr<TransportManager> gTransports;
+static nlohmann::json gTransportsSection;       // с чем создан/заказан gTransports
+static nlohmann::json gTransportsPending;       // конфиг для пересоздания
+static bool gTransportsReloadPending = false;
+
+static std::shared_ptr<TransportManager> currentTransports()
+{
+    std::lock_guard<std::mutex> lock(gTransportsMutex);
+    return gTransports;
+}
+
+static void requestTransportReload(const nlohmann::json& config)
+{
+    const nlohmann::json section = config.value("transports", nlohmann::json::object());
+    std::lock_guard<std::mutex> lock(gTransportsMutex);
+    if (section == gTransportsSection)
+        return;
+    gTransportsSection = section;
+    gTransportsPending = config;
+    gTransportsReloadPending = true;
+    gTransportsChanged.notify_all();
+}
+
+// Запросы вида "GET /path " — длина префикса считается компилятором
+template <size_t N>
+static bool startsWith(const std::string& text, const char (&prefix)[N])
+{
+    return text.compare(0, N - 1, prefix) == 0;
+}
+// mtime config.json после нашего собственного сохранения: вахтёр не должен
+// перечитывать (и пересоздавать детектор) то, что сервер только что применил
+static std::atomic<int64_t> gOwnSaveMtime{0};
 static std::mutex gPreviewMutex;
 static std::condition_variable gPreviewInputReady;
 static std::condition_variable gPreviewJpegReady;
@@ -253,17 +300,26 @@ static std::string saveConfigAtomic(const nlohmann::json& j)
         if (!o)
             return "ошибка записи " + tmp;
     }
+#ifndef _WIN32
     int fd = open(tmp.c_str(), O_RDONLY);
     if (fd >= 0)
     {
         fsync(fd);
         close(fd);
     }
-    // бэкап предыдущего (один шаг назад)
-    rename(gConfigPath.c_str(), (gConfigPath + ".bak").c_str());
-    if (rename(tmp.c_str(), gConfigPath.c_str()))
-        return "rename failed";
+#endif
+    // бэкап предыдущего (один шаг назад); fs::rename заменяет существующий
+    // файл и на Windows (rename() из CRT там падает с EEXIST)
+    std::error_code error;
+    std::filesystem::rename(gConfigPath, gConfigPath + ".bak", error);
+    error.clear();
+    std::filesystem::rename(tmp, gConfigPath, error);
+    if (error)
+        return "rename failed: " + error.message();
+#ifndef _WIN32
     sync();
+#endif
+    gOwnSaveMtime = cfgMtime(gConfigPath);
     return "";
 }
 
@@ -275,13 +331,17 @@ static std::string saveConfigAtomic(const nlohmann::json& j)
 //   GET  /train       — режим обучения нейросети (TrainingService)
 static const char kPage[] = R"HTML(<!doctype html><html><head><meta charset="utf-8">
 <title>SeeSharp vision</title><style>
-body{font-family:sans-serif;background:#111;color:#eee;margin:12px;max-width:1100px}
+body{font-family:sans-serif;background:#111;color:#eee;margin:12px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,38%);gap:16px;align-items:start}
+.side{position:sticky;top:8px;max-height:calc(100vh - 16px);overflow:auto}
+.actions{position:sticky;bottom:0;background:#111;padding:8px 0;border-top:1px solid #333;z-index:3}
+@media(max-width:1000px){.layout{grid-template-columns:1fr}.side{position:static;max-height:none;order:-1}.streams{grid-template-columns:1fr 1fr}}
 button{margin:2px;padding:6px 12px;background:#333;color:#eee;border:1px solid #555;cursor:pointer}
 button:hover{background:#464}
 button.act{background:#464;border-color:#7a7}
 button.selecting{background:#075b75;border-color:#28b4ff}
 textarea{width:100%;height:320px;background:#181818;color:#9e9;font-family:monospace;font-size:12px}
-img{max-width:100%;border:1px solid #444}.streams{display:grid;grid-template-columns:1fr 1fr;gap:8px}.streams h4{margin:4px}#st{margin-left:10px;color:#fb0}
+img{max-width:100%;border:1px solid #444}.streams{display:grid;grid-template-columns:1fr;gap:8px}.streams h4{margin:4px}#st{margin-left:10px;color:#fb0}
 .selectFrame{position:relative;display:inline-block;max-width:100%}.selectFrame img{display:block}.selectFrame canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
 .blobSampler{display:flex;align-items:center;gap:8px;margin:6px 0 10px}.blobSampler input{width:55px;background:#222;color:#eee;border:1px solid #555;padding:4px}
 details{border:1px solid #383838;margin:6px 0;background:#161616}
@@ -291,7 +351,10 @@ details details>summary{font-weight:normal;color:#9bd}
 .row{display:flex;align-items:center;gap:8px;padding:2px 0}
 .row label{flex:0 0 260px;color:#bbb;font-size:13px;cursor:help}
 .row input[type=text],.row input[type=number]{background:#222;color:#eee;border:1px solid #555;padding:3px 6px;width:190px}
+.row select{background:#222;color:#eee;border:1px solid #555;padding:3px 6px;width:204px}
 .row input[type=color]{width:38px;height:28px;padding:1px;border:1px solid #555;background:#222;cursor:pointer}
+.blobColorRow{flex-wrap:wrap}.blobColorEditor{flex:1 0 100%;display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px;box-sizing:border-box;background:#202020}
+.blobColorEditor label{flex:initial;display:flex;align-items:center;gap:4px}.blobColorEditor input[type=number]{width:70px}.blobColorEditor canvas{width:180px;height:180px;touch-action:none;cursor:crosshair}.blobColorEditor select{background:#222;color:#eee;padding:5px}.blobColorBounds{flex-basis:100%;display:grid;gap:6px}.blobColorChannels{display:flex;flex-wrap:wrap;gap:8px}.blobColorEditor .hint{flex-basis:100%;color:#aaa}
 .row input:focus{border-color:#7a7;outline:none}
 .hint{color:#666;font-size:12px}
 .linkedEditor{border:1px solid #475847;background:#141a14;padding:10px;margin:8px 0}
@@ -299,13 +362,12 @@ details details>summary{font-weight:normal;color:#9bd}
 .linkedCard,.linkedRow{border:1px solid #384838;background:#1a211a;padding:7px}.linkedCard select,.linkedRow select{background:#222;color:#eee;border:1px solid #555;padding:4px}
 .linkedRow{display:flex;align-items:center;gap:6px;margin-top:5px}.linkedRow span{color:#9bd}.danger{color:#fbb;border-color:#744}
 .swatch{display:inline-block;width:16px;height:16px;border:1px solid #888;vertical-align:middle;margin-right:5px}
+#devTests{border-collapse:collapse;width:100%;font-size:13px}#devTests td{border-top:1px solid #333;padding:3px 6px;vertical-align:top}
+.pass{color:#8d8}.fail{color:#f88}.skip{color:#bb8}
 </style></head><body>
 <h3 id="appTitle">SeeSharp vision</h3><a id="trainLink" href="/train" style="float:right;color:#c9a7ff;border:1px solid #6d4bb0;padding:6px 12px;text-decoration:none">Обучение нейросети →</a><label><span id="languageLabel">Language</span> <select id="language" onchange="setLanguage(this.value)"><option value="ru">Русский</option><option value="en">English</option></select></label>
-<div class="streams"><div><h4 id="sourceTitle">Source</h4><div class="selectFrame"><img id="src" alt="source is not ready"><canvas id="selection"></canvas></div></div>
-<div><h4 id="resultTitle">Detection result</h4><img id="v" alt="result is not ready"></div></div><br>
-<div class="blobSampler" id="blobSampler"><span id="blobPatternLabel">Blob pattern index</span><input id="blobPattern" type="number" min="0" value="0">
-<button id="configureBlobButton" onclick="configureBlobFromSelection()">Configure blob from selected contour</button>
-<span class="hint" id="blobSelectionHint">Hold the pointer and trace the object contour</span></div>
+<label class="hint"><input type="checkbox" id="devMode"> Developer mode / Режим разработчика</label>
+<div class="layout"><div class="main">
 <div id="modes"></div>
 <h4><span id="parametersTitle">Параметры</span> <span class="hint" id="parametersHint">(секция активного режима + общие)</span></h4>
 <div><label class="hint"><input type="checkbox" id="all" onchange="render()"> <span id="showAllLabel">показать все секции</span></label>
@@ -314,17 +376,32 @@ details details>summary{font-weight:normal;color:#9bd}
 <button id="generalTab" onclick="setParamTab('general')">General parameters</button>
 <button id="uartTab" onclick="setParamTab('uart')">UART metadata</button></div>
 <div id="form"></div>
-<textarea id="cfg" spellcheck="false" style="display:none"></textarea><br>
-<button id="applyButton" onclick="send('/apply')">Применить (до перезапуска)</button>
+<textarea id="cfg" spellcheck="false" style="display:none"></textarea>
+<div class="actions"><button id="applyButton" onclick="send('/apply')">Применить (до перезапуска)</button>
 <button id="saveButton" onclick="send('/config')">Сохранить (постоянно)</button>
-<button id="revertButton" onclick="revert()">Откатить к сохранённому</button><span id="st"></span>
+<button id="revertButton" onclick="revert()">Откатить к сохранённому</button><span id="st"></span></div>
 <details id="uartLogPanel"><summary>UART RX log / Журнал приёма UART</summary>
-<p>CM5 RX ← controller TX. BYTES: raw data; PACKET: DXL command. Last 100 entries.</p>
-<button id="uartLogPause" onclick="uartLogPaused=!uartLogPaused;this.textContent=uartLogPaused?'Resume / Продолжить':'Pause / Пауза'">Pause / Пауза</button>
+<p>CM5 RX ← controller TX. BYTES: raw data; PACKET: DXL command or binary echo; INFO/WARN/ERROR: transport events. Last 200 entries.</p>
+<button id="uartLogPause">Pause / Пауза</button>
 <label><input id="uartLogRaw" type="checkbox">Show raw bytes / Показать байты</label>
-<div id="uartLogStatus" role="status"></div>
+<div id="uartLogStatus" role="status">Откройте журнал для загрузки / Open log to load</div>
 <pre id="uartLogOutput" style="max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
 </details>
+<details id="uartTxLogPanel"><summary>UART TX log / Журнал передачи UART</summary>
+<p>UART TX → controller RX. BYTES: written data; PACKET: DXL response or binary frame; INFO/WARN/ERROR: transport events. Last 200 entries.</p>
+<button id="uartTxLogPause">Pause / Пауза</button>
+<label><input id="uartTxLogRaw" type="checkbox">Show raw bytes / Показать байты</label>
+<div id="uartTxLogStatus" role="status">Откройте журнал для загрузки / Open log to load</div>
+<pre id="uartTxLogOutput" style="max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+</details>
+<details id="devPanel" open hidden><summary>Developer mode: self-tests / Режим разработчика: самотесты</summary><div class="body">
+<p class="hint">Tests run inside mainCV on the device. unit — pure protocol code; live — the running program (HTTP routes, UART port, TX); hardware — sends bytes to UART (TX↔RX jumper). On boards the admin token below is required.<br>
+Тесты выполняются внутри mainCV на устройстве. unit — код протоколов; live — работающая программа; hardware — посылает байты в UART (перемычка TX↔RX). На платах нужен токен администратора (ниже).</p>
+<label><input type="checkbox" id="devHardware"> Allow hardware tests / Разрешить аппаратные тесты</label>
+<div><button id="devRunAll">Run all / Запустить все</button><button id="devRunSelected">Run selected / Запустить выбранные</button><button id="devReload">Reload list / Обновить список</button></div>
+<div id="devStatus" role="status"></div>
+<table id="devTests"></table>
+</div></details>
 <details><summary id="adminTitle">System administration</summary><div class="body">
 <div class="row"><label>Admin token</label><input id="admToken" type="password"></div>
 <button onclick="adminGet('status')">System status</button>
@@ -345,18 +422,84 @@ details details>summary{font-weight:normal;color:#9bd}
 <button onclick="adminPost({op:'terminal',command:document.getElementById('admCmd').value})">Execute</button>
 <textarea id="admOut" spellcheck="false"></textarea>
 </div></details>
+</div>
+<aside class="side">
+<div class="streams"><div><h4 id="sourceTitle">Source</h4><div class="selectFrame"><img id="src" alt="source is not ready"><canvas id="selection"></canvas></div></div>
+<div><h4 id="resultTitle">Detection result</h4><img id="v" alt="result is not ready"></div></div>
+<div class="blobSampler" id="blobSampler"><span id="blobPatternLabel">Blob pattern index</span><input id="blobPattern" type="number" min="0" value="0">
+<button id="configureBlobButton" onclick="configureBlobFromSelection()">Configure blob from selected contour</button>
+<span class="hint" id="blobSelectionHint">Hold the pointer and trace the object contour</span></div>
+</aside></div>
 <script>
-const modes=['off','aruco_detection','object_detection','blob_detection','line_detection','circle_detection'];
+)HTML"
+#include "web/dev_mode_js.hpp"
+R"HTML(
+setupDevMode();
+</script>
+<script>
+// Keep UART diagnostics independent of video, canvas and configuration setup.
+function setupUartLog(prefix,direction){
+  const panel=document.getElementById(prefix+'Panel');
+  const status=document.getElementById(prefix+'Status');
+  const out=document.getElementById(prefix+'Output');
+  const pause=document.getElementById(prefix+'Pause');
+  const raw=document.getElementById(prefix+'Raw');
+  let paused=false,busy=false,timer=null,lastLog=null;
+  function renderLog(log){
+    status.textContent=uartLogSummary(log,direction);
+    const atBottom=out.scrollHeight-out.scrollTop-out.clientHeight<30;
+    out.textContent=log.entries.filter(e=>uartEntryVisible(e,raw.checked)).map(uartEntryText).join('\n')||
+      (direction==='TX'?'No transmitted packets / Нет переданных пакетов':'No received packets / Нет принятых пакетов');
+    if(atBottom)out.scrollTop=out.scrollHeight;
+  }
+  async function poll(){
+    if(busy)return;
+    clearTimeout(timer);
+    if(!panel.open||paused)return;
+    busy=true;
+    if(!lastLog)status.textContent='Loading UART '+direction+' / Загрузка…';
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),5000);
+    try{
+      const response=await fetch('/uart/'+direction.toLowerCase()+'-log',{cache:'no-store',signal:controller.signal});
+      if(!response.ok)throw new Error('HTTP '+response.status);
+      const log=await response.json();
+      if(!Array.isArray(log.entries))throw new Error('Invalid UART log response');
+      lastLog=log;
+      if(!paused)renderLog(log);
+    }catch(error){
+      status.textContent='UART '+direction+': '+(error.name==='AbortError'?'Request timed out / Сервер не ответил за 5 секунд':error.message);
+    }finally{
+      clearTimeout(timeout);
+      busy=false;
+      if(panel.open&&!paused)timer=setTimeout(poll,1000);
+    }
+  }
+  panel.addEventListener('toggle',poll);
+  pause.addEventListener('click',()=>{
+    paused=!paused;
+    pause.textContent=paused?'Resume / Продолжить':'Pause / Пауза';
+    if(paused)clearTimeout(timer);else poll();
+  });
+  raw.addEventListener('change',()=>{if(lastLog)renderLog(lastLog);});
+  poll();
+}
+setupUartLog('uartLog','RX');
+setupUartLog('uartTxLog','TX');
+</script>
+<script>
+const modes=['off','aruco_detection','object_detection','classification','blob_detection','line_detection','circle_detection'];
 let language='ru';
 const uiText={
-  ru:{language:'Язык',source:'Исходное видео',result:'Результат детекции',blobPattern:'Номер цветового шаблона',configureBlob:'Настроить blob по выделенному контуру',selectHint:'Удерживая кнопку, обведите контур объекта',parameters:'Параметры',parametersHint:'(активный алгоритм и общие настройки)',showAll:'показать все разделы',raw:'редактировать JSON',detectorTab:'Параметры детектора',generalTab:'Общие параметры',uartTab:'Метаданные UART',apply:'Применить',save:'Сохранить',revert:'Откатить',linkedEditor:'Редактор связанного объекта',components:'Количество blobs в связанном объекте',selectVideo:'Выбрать на видео',remove:'Удалить',drawLink:'Провести связь на видео',manualLink:'Добавить связь вручную',base:'базовый',baseLink:'Базовая связь',admin:'Системное администрирование',train:'Обучение нейросети →'},
-  en:{language:'Language',source:'Source video',result:'Detection result',blobPattern:'Blob pattern index',configureBlob:'Configure blob from selected contour',selectHint:'Hold the pointer and trace the object contour',parameters:'Parameters',parametersHint:'(active detector and general settings)',showAll:'show all sections',raw:'edit JSON',detectorTab:'Detector parameters',generalTab:'General parameters',uartTab:'UART metadata',apply:'Apply',save:'Save',revert:'Revert',linkedEditor:'Linked blob object editor',components:'Number of blobs in linked object',selectVideo:'Select on video',remove:'Remove',drawLink:'Draw link on video',manualLink:'Add link manually',base:'base',baseLink:'Base link',admin:'System administration',train:'Model training →'}
+  ru:{language:'Язык',source:'Исходное видео',result:'Результат детекции',blobPattern:'Номер цветового шаблона',configureBlob:'Настроить blob по выделенному контуру',selectHint:'Удерживая кнопку, обведите контур объекта',parameters:'Параметры',parametersHint:'(активный алгоритм и общие настройки)',showAll:'показать все разделы',raw:'редактировать JSON',detectorTab:'Параметры детектора',generalTab:'Общие параметры',uartTab:'Метаданные UART',apply:'Применить',save:'Сохранить',revert:'Откатить',linkedEditor:'Редактор связанного объекта',components:'Количество blobs в связанном объекте',selectVideo:'Выбрать на видео',remove:'Удалить',drawLink:'Провести связь на видео',manualLink:'Добавить связь вручную',base:'базовый',baseLink:'Базовая связь',admin:'Системное администрирование',configureBlobHint:'Пересчитывает цветовой диапазон, площадь и минимальные размеры шаблона с указанным номером по пикселям внутри обведённого контура. Положение на кадре не запоминает.',selectVideoHint:'То же, что «Настроить blob по выделенному контуру» для шаблона, назначенного этому компоненту, и дополнительно запоминает положение компонента на кадре для построения связей. Оба действия перезаписывают один и тот же цветовой шаблон: действует последнее.',train:'Обучение нейросети →'},
+  en:{language:'Language',source:'Source video',result:'Detection result',blobPattern:'Blob pattern index',configureBlob:'Configure blob from selected contour',selectHint:'Hold the pointer and trace the object contour',parameters:'Parameters',parametersHint:'(active detector and general settings)',showAll:'show all sections',raw:'edit JSON',detectorTab:'Detector parameters',generalTab:'General parameters',uartTab:'UART metadata',apply:'Apply',save:'Save',revert:'Revert',linkedEditor:'Linked blob object editor',components:'Number of blobs in linked object',selectVideo:'Select on video',remove:'Remove',drawLink:'Draw link on video',manualLink:'Add link manually',base:'base',baseLink:'Base link',admin:'System administration',configureBlobHint:'Recomputes the color range, area and minimum size of the pattern with the given index from the pixels inside the traced contour. Does not remember the position on the frame.',selectVideoHint:'Same as "Configure blob from selected contour" for the pattern assigned to this component, and additionally remembers the component position on the frame for links. Both actions overwrite the same color pattern: the last one wins.',train:'Model training →'}
 };
-const modeNames={ru:{off:'Выключено',aruco_detection:'ArUco-маркеры',object_detection:'Объекты YOLO',blob_detection:'Цветовые blobs',line_detection:'Линии',circle_detection:'Окружности'},en:{off:'Off',aruco_detection:'ArUco detection',object_detection:'Object detection',blob_detection:'Blob detection',line_detection:'Line detection',circle_detection:'Circle detection'}};
+const modeNames={ru:{off:'Выключено',aruco_detection:'ArUco-маркеры',object_detection:'Объекты YOLO',classification:'Классификация',blob_detection:'Цветовые blobs',line_detection:'Линии',circle_detection:'Окружности'},en:{off:'Off',aruco_detection:'ArUco detection',object_detection:'Object detection',classification:'Classification',blob_detection:'Blob detection',line_detection:'Line detection',circle_detection:'Circle detection'}};
 function tr(key){return (uiText[language]||uiText.en)[key]||key;}
 function applyLocalization(){
   const values={languageLabel:tr('language'),sourceTitle:tr('source'),resultTitle:tr('result'),blobPatternLabel:tr('blobPattern'),configureBlobButton:tr('configureBlob'),blobSelectionHint:tr('selectHint'),parametersTitle:tr('parameters'),parametersHint:tr('parametersHint'),showAllLabel:tr('showAll'),rawLabel:tr('raw'),detectorTab:tr('detectorTab'),generalTab:tr('generalTab'),uartTab:tr('uartTab'),applyButton:tr('apply'),saveButton:tr('save'),revertButton:tr('revert'),adminTitle:tr('admin'),trainLink:tr('train')};
   Object.entries(values).forEach(([id,value])=>{const element=document.getElementById(id);if(element)element.textContent=value;});
+  document.getElementById('configureBlobButton').title=tr('configureBlobHint');
   document.getElementById('language').value=language;
   [...document.getElementById('modes').children].forEach(button=>button.textContent=(modeNames[language]||modeNames.en)[button.dataset.m]||button.dataset.m);
 }
@@ -370,6 +513,7 @@ function startVideoStream(id,path){
   image.onerror=()=>setTimeout(()=>{image.src=path+'?t='+Date.now();},1000);
   image.src=path+'?t='+Date.now();
 }
+window.addEventListener('resize',resizeSelectionOverlay);
 startVideoStream('src','/source.mjpg');
 startVideoStream('v','/preview.mjpg');
 const selectionCanvas=document.getElementById('selection'),selectionContext=selectionCanvas.getContext('2d');
@@ -406,9 +550,9 @@ function configureBlobFromSelection(){
   const currentConfig=current();if(!currentConfig)return;cfgObj=currentConfig;
   const image=document.getElementById('src'),patterns=((cfgObj.blob_detection||{}).one_color_patterns||[]);
   const index=Number(document.getElementById('blobPattern').value);
-  if(!selectionPolygon||selectionPolygon.length<3){st.textContent='Trace a closed contour around the blob first.';return;}
-  if(!image.naturalWidth||!image.naturalHeight){st.textContent='Source frame is not ready.';return;}
-  if(!Number.isInteger(index)||index<0||index>=patterns.length){st.textContent='Blob pattern index is out of range.';return;}
+  if(!selectionPolygon||selectionPolygon.length<3){st.textContent=t2('Сначала обведите замкнутый контур вокруг объекта.','Trace a closed contour around the blob first.');return;}
+  if(!image.naturalWidth||!image.naturalHeight){st.textContent=t2('Исходный кадр ещё не готов.','Source frame is not ready.');return;}
+  if(!Number.isInteger(index)||index<0||index>=patterns.length){st.textContent=t2('Номер цветового шаблона вне диапазона.','Blob pattern index is out of range.');return;}
   const scaleX=image.naturalWidth/selectionCanvas.width,scaleY=image.naturalHeight/selectionCanvas.height;
   const polygon=selectionPolygon.map(point=>({x:point.x*scaleX,y:point.y*scaleY}));
   const xs=polygon.map(point=>point.x),ys=polygon.map(point=>point.y);
@@ -420,21 +564,27 @@ function configureBlobFromSelection(){
   const pixels=context.getImageData(roi.x,roi.y,roi.w,roi.h).data,samples=[];
   const stride=Math.max(1,Math.floor((roi.w*roi.h)/12000));
   for(let pixel=0;pixel<roi.w*roi.h;pixel+=stride){const x=pixel%roi.w,row=Math.floor(pixel/roi.w);if(!pointInPolygon(roi.x+x+.5,roi.y+row+.5,polygon))continue;
-    const offset=pixel*4,r=pixels[offset],g=pixels[offset+1],b=pixels[offset+2],y=.299*r+.587*g+.114*b;samples.push([y,(r-y)*.713+128,(b-y)*.564+128]);}
-  if(samples.length<10){st.textContent='Selected contour is too small.';return;}
+    const offset=pixel*4,r=pixels[offset],g=pixels[offset+1],b=pixels[offset+2],y=.299*r+.587*g+.114*b;samples.push([y,(r-y)*.713+128,(b-y)*.564+128,r,g,b]);}
+  if(samples.length<10){st.textContent=t2('Выделенный контур слишком мал.','Selected contour is too small.');return;}
   const center=[0,1,2].map(channel=>percentile(samples.map(sample=>sample[channel]),.5));
   let foreground=samples.filter(sample=>Math.hypot(sample[1]-center[1],sample[2]-center[2])<=24&&Math.abs(sample[0]-center[0])<=55);
   if(foreground.length<samples.length*.1)foreground=samples.sort((a,b)=>Math.hypot(a[0]-center[0],a[1]-center[1],a[2]-center[2])-Math.hypot(b[0]-center[0],b[1]-center[1],b[2]-center[2])).slice(0,Math.max(1,Math.floor(samples.length*.5)));
-  const channels=[0,1,2].map(channel=>foreground.map(sample=>sample[channel]));
-  const lower=channels.map(values=>clampByte(percentile(values,.05)-6));
-  const upper=channels.map(values=>clampByte(percentile(values,.95)+6));
   const pattern=patterns[index],area=polygonArea(polygon)*foreground.length/samples.length;
-  pattern.lower_range=lower;pattern.upper_range=upper;pattern.min_area=Math.max(1,Math.round(area*.45));pattern.max_area=Math.round(area*1.9);
+  normalizeBlobColor(pattern);
+  const modelSamples=foreground.map(sample=>colorRgbToModel(sample.slice(3),pattern.color_model));
+  const maxima=colorModelMaxima(pattern.color_model);
+  pattern.lower_range=maxima.map((max,i)=>Math.max(0,percentile(modelSamples.map(v=>v[i]),.05)-max*.025));
+  pattern.upper_range=maxima.map((max,i)=>Math.min(max,percentile(modelSamples.map(v=>v[i]),.95)+max*.025));
+  if(colorHasHue(pattern.color_model)){
+    const hues=modelSamples.map(v=>v[0]),anchor=hues[0];
+    const unwrapped=hues.map(h=>anchor+((h-anchor+540)%360)-180);
+    const lo=percentile(unwrapped,.05)-9,hi=percentile(unwrapped,.95)+9;
+    pattern.lower_range[0]=hi-lo>=360?0:(lo+360)%360;
+    pattern.upper_range[0]=hi-lo>=360?360:(hi+360)%360;
+  }
+  pattern.min_area=Math.max(1,Math.round(area*.45));pattern.max_area=Math.round(area*1.9);
   pattern.min_width=Math.max(1,Math.round(roi.w*.5));pattern.min_height=Math.max(1,Math.round(roi.h*.5));
-  pattern.min_luminance=lower[0];pattern.max_luminance=upper[0];
-  pattern.min_chrominance_red=lower[1];pattern.max_chrominance_red=upper[1];
-  pattern.min_chrominance_blue=lower[2];pattern.max_chrominance_blue=upper[2];
-  st.textContent='Blob pattern '+index+' configured from a '+Math.round(polygonArea(polygon))+' px² contour. Review and Apply settings.';
+  st.textContent=t2('Шаблон '+index+' настроен по контуру '+Math.round(polygonArea(polygon))+' пикс². Проверьте параметры и нажмите «Применить».','Blob pattern '+index+' configured from a '+Math.round(polygonArea(polygon))+' px² contour. Review and Apply settings.');
   render();
 }
 const md=document.getElementById('modes');
@@ -497,11 +647,21 @@ const ruLabels={
 enabled:'Включено',device:'Устройство',baud:'Скорость UART, бит/с',format:'Формат',host:'Адрес получателя',port:'Порт',max_objects:'Максимум объектов',blob_detection:'Детекция blobs',aruco_detection:'Детекция ArUco',object_detection:'Детекция объектов',line_detection:'Детекция линий',circle_detection:'Детекция окружностей',general_params:'Общие параметры',transports:'Транспортные протоколы',uart_binary:'Бинарный UART',processing_mode:'Режим обработки',ui_language:'Язык интерфейса',debug_mode:'Отладочный режим',camera_rotation:'Поворот камеры, градусы',exposure_ev:'Экспозиция, EV',white_balance_bgr:'Баланс белого [B, G, R]',contrast:'Контрастность',brightness:'Яркость',enable_one_color_detection:'Детекция отдельных цветовых областей',enable_multicolor_detection:'Детекция связанных объектов',max_composite_objects:'Максимум связанных объектов',one_color_patterns:'Цветовые шаблоны',multicolor_patterns:'Шаблоны связанных объектов',min_area:'Минимальная площадь, пикс²',max_area:'Максимальная площадь, пикс²',min_width:'Минимальная ширина, пикс',min_height:'Минимальная высота, пикс',lower_range:'Нижняя граница YCrCb [Y, Cr, Cb]',upper_range:'Верхняя граница YCrCb [Y, Cr, Cb]',min_circularity:'Минимальная округлость',max_circularity:'Максимальная округлость',min_inertia:'Минимальная инерция',max_inertia:'Максимальная инерция',min_convexity:'Минимальная выпуклость',max_convexity:'Максимальная выпуклость',min_vertices:'Минимум вершин',max_vertices:'Максимум вершин',polygon_approximation:'Аппроксимация контура',dictionary:'Словарь ArUco',marker_length:'Размер маркера, м',allowed_ids:'Разрешённые ID',model_onnx:'Файл модели ONNX',model_rknn:'Файл модели RKNN',class_names_file:'Файл названий классов',input_width:'Ширина входа, пикс',input_height:'Высота входа, пикс',confidence_threshold:'Порог уверенности',nms_threshold:'Порог NMS IoU',output_layout:'Расположение данных выхода',output_attributes:'Количество атрибутов выхода',output_has_objectness:'Выход содержит objectness',min_radius:'Минимальный радиус, пикс',max_radius:'Максимальный радиус, пикс',distance:'Минимальное расстояние центров, пикс',min_angle:'Минимальный угол, градусы',max_angle:'Максимальный угол, градусы',max_lines:'Максимум линий',threshold:'Порог',overall_threshold:'Общий порог',weight:'Вес',goal:'Целевое значение',size:'Размер',size_measure:'Способ измерения размера',nodes:'Компоненты',links:'Связи',length_absolute:'Абсолютная длина',length_relative:'Относительная длина',angle_absolute:'Абсолютный угол',angle_relative:'Относительный угол'};
 Object.assign(labels,{web_preview:'Web preview',max_width:'Maximum preview width, px'});
 Object.assign(hints,{web_preview:'Controls the shared MJPEG cache used by all web clients.',max_width:'Frames wider than this value are downscaled before JPEG encoding.'});
-Object.assign(ruLabels,{web_preview:'Веб-просмотр',jpeg_quality:'Качество JPEG, 30–95',max_fps:'Максимальная частота, FPS',max_width:'Максимальная ширина, пикс'});
+Object.assign(ruLabels,{web_preview:'Веб-просмотр',jpeg_quality:'Качество JPEG, 30–95',max_fps:'Максимальная частота, FPS',max_width:'Максимальная ширина, пикс',
+  canny_threshold1:'Нижний порог Canny',canny_threshold2:'Верхний порог Canny',canny_aperture_size:'Размер ядра Canny, пикс',canny_l2_gradient:'Точный градиент L2',
+  hough_rho:'Шаг Хафа по расстоянию, пикс',hough_theta:'Шаг Хафа по углу, рад',hough_threshold:'Порог голосов Хафа',hough_min_line_length:'Минимальная длина линии, пикс',hough_max_line_gap:'Максимальный разрыв линии, пикс',
+  roi_x:'ROI X, доля кадра',roi_y:'ROI Y, доля кадра',roi_width:'Ширина ROI, доля кадра',roi_height:'Высота ROI, доля кадра',hough_param1:'Порог границ',hough_param2:'Порог аккумулятора',
+  blob_id:'ID цветовых шаблонов',min:'Минимум',max:'Максимум',circularity:'Округлость',inertia:'Инерция',convexity:'Выпуклость',angle:'Угол, градусы',id:'ID',color_model:'Цветовая модель',
+  system_admin:'Системное администрирование',token:'Токен администратора',file_root:'Корень файлов',terminal_enabled:'Разрешить терминал',
+  udp_metadata:'Метаданные UDP',udp_video:'Видео UDP',usb_stream:'Поток USB',uart_dxl:'UART DXL',metadata:'Передавать метаданные',video:'Передавать видео',packet_size:'Размер UDP-пакета, байт',rs485:'Управление направлением RS-485',startup_push:'Отправлять метаданные автоматически',push_interval_ms:'Интервал отправки, мс',eeprom_file:'Файл EEPROM DXL',
+  data_yaml:'Описание датасета YOLO',base_model:'Базовая модель',epochs:'Эпохи обучения',image_size:'Размер изображения обучения, пикс',output_onnx:'Выходной файл ONNX',class_names:'Названия классов',
+  min_luminance:'Минимальная яркость Y, 0–255',max_luminance:'Максимальная яркость Y, 0–255',min_chrominance_red:'Минимум Cr, 0–255',max_chrominance_red:'Максимум Cr, 0–255',min_chrominance_blue:'Минимум Cb, 0–255',max_chrominance_blue:'Максимум Cb, 0–255',
+  resize_size:'Размер до центральной обрезки, пикс',center_crop:'Центральная обрезка вместо растяжения',swap_rb:'Поменять каналы R и B'});
 function fieldLabel(key){return language==='ru'?(ruLabels[key]||labels[key]||key.replaceAll('_',' ')):(labels[key]||key.replaceAll('_',' ').replace(/^./,c=>c.toUpperCase()));}
-function fieldHint(key){return language==='ru'?('Настройка «'+fieldLabel(key)+'».'):(hints[key]||'Configuration parameter: '+fieldLabel(key)+'.');}
+function fieldHint(key){const hint=language==='ru'?ruHints[key]:hints[key];return hint||(language==='ru'?'Настройка «'+fieldLabel(key)+'».':'Configuration parameter: '+fieldLabel(key)+'.');}
+function t2(ru,en){return language==='ru'?ru:en;}
 function contextualFieldLabel(key,path){
-  if(path[0]==='transports'&&path[1]==='uart_binary')return({enabled:'Enable UART metadata',max_objects:'Maximum objects per packet'}[key]||fieldLabel(key));
+  if(path[0]==='transports'&&path[1]==='uart_binary')return((language==='ru'?{enabled:'Включить метаданные UART',max_objects:'Максимум объектов в пакете'}:{enabled:'Enable UART metadata',max_objects:'Maximum objects per packet'})[key]||fieldLabel(key));
   return fieldLabel(key);
 }
 function clampByte(v){return Math.max(0,Math.min(255,Math.round(v)));}
@@ -519,36 +679,37 @@ function pathInput(path){
   const encoded=JSON.stringify(path);
   return [...document.querySelectorAll('[data-path]')].find(e=>e.dataset.path===encoded);
 }
-function addBlobColorPicker(row,path,lower){
-  if(path.length<4||path[0]!=='blob_detection'||path[1]!=='one_color_patterns'||path[path.length-1]!=='lower_range')return;
-  const upperPath=path.slice(); upperPath[upperPath.length-1]='upper_range';
-  const configuredUpper=cfgObj.blob_detection.one_color_patterns[path[2]].upper_range;
-  const center=lower.map((value,index)=>(value+configuredUpper[index])/2);
-  const caption=el('span','hint'); caption.textContent='Color'; row.appendChild(caption);
-  const picker=el('input'); picker.type='color'; picker.value=yCrCbToHex(center);
-  picker.title='Select the target blob color. The current YCrCb tolerance width is preserved.';
-  picker.oninput=()=>{
-    const lowerInput=pathInput(path),upperInput=pathInput(upperPath);
-    if(!lowerInput||!upperInput)return;
-    const low=lowerInput.value.split(',').map(Number),high=upperInput.value.split(',').map(Number);
-    const half=[0,1,2].map(index=>Math.max(1,(high[index]-low[index])/2));
-    const selected=hexToYCrCb(picker.value);
-    lowerInput.value=selected.map((value,index)=>clampByte(value-half[index])).join(', ');
-    upperInput.value=selected.map((value,index)=>clampByte(value+half[index])).join(', ');
-  };
-  row.appendChild(picker);
-}
+)HTML"
+#include "web/vendor/hsluv/hsluv_js.hpp"
+#include "web/blob_color_picker_js.hpp"
+#include "web/param_meta_js.hpp"
+R"HTML(
 function fieldRow(key,val,path){
   const r=el('div','row'), l=el('label'); l.textContent=contextualFieldLabel(key,path); l.title=fieldHint(key)+' JSON key: '+key; r.appendChild(l);
-  let i=el('input');
-  if(typeof val==='boolean'){i.type='checkbox';i.checked=val;i.dataset.t='b';}
-  else if(typeof val==='number'){i.type='number';i.value=val;i.dataset.t='n';
-    i.step=Number.isInteger(val)?'1':'any';}
-  else if(Array.isArray(val)){i.type='text';i.value=val.join(', ');i.dataset.t='a';
-    i.dataset.num=val.every(x=>typeof x==='number')?'1':'0';}
-  else{i.type='text';i.value=val;i.dataset.t='s';}
+  const meta=fieldMeta(key,path,val);
+  let i;
+  if(meta.options&&(typeof val==='number'||typeof val==='string')){
+    // Список допустимых значений: свободный ввод ломал детектор (например,
+    // canny_aperture_size=4 -> исключение OpenCV в потоке обработки).
+    i=el('select');i.dataset.t=typeof val==='number'?'n':'s';
+    const options=meta.options.slice();
+    if(!options.some(o=>String(o[0])===String(val)))options.unshift([val,String(val)+t2(' (недопустимо)',' (invalid)')]);
+    options.forEach(([value,text])=>{const o=el('option');o.value=String(value);o.textContent=text;o.selected=String(value)===String(val);i.appendChild(o);});
+    if(key==='ui_language'&&path[0]==='general_params')i.onchange=()=>setLanguage(i.value);
+  }else{
+    i=el('input');
+    if(typeof val==='boolean'){i.type='checkbox';i.checked=val;i.dataset.t='b';}
+    else if(typeof val==='number'){i.type='number';i.value=val;i.dataset.t='n';
+      i.step=String(meta.step);if(meta.min!==undefined)i.min=meta.min;if(meta.max!==undefined)i.max=meta.max;}
+    else if(Array.isArray(val)){i.type='text';i.value=val.join(', ');i.dataset.t='a';
+      i.dataset.num=val.every(x=>typeof x==='number')?'1':'0';}
+    else{i.type='text';i.value=val;i.dataset.t='s';}
+  }
   i.title=l.title; i.dataset.path=JSON.stringify(path); r.appendChild(i);
-  if(key==='lower_range'&&Array.isArray(val))addBlobColorPicker(r,path,val);
+  if(path.length===4&&path[0]==='blob_detection'&&path[1]==='one_color_patterns'&&['lower_range','upper_range'].includes(key)){
+    i.type='hidden';l.hidden=true;
+    if(key==='lower_range')addBlobColorPicker(r,path,val);else r.hidden=true;
+  }
   return r;
 }
 function linkedDefaults(){return{
@@ -565,25 +726,25 @@ function setLinkedNodeCount(patternIndex,value){syncLinkedEdit(blob=>{
   const points=linkedPoints[patternIndex]||{};Object.keys(points).forEach(id=>{if(Number(id)>=count)delete points[id];});
 });}
 function startLinkedPartSelection(patternIndex,nodeIndex){
-  cfgObj=collect();linkedAction={type:'part',patternIndex,nodeIndex};selectionPolygon=null;linkPreview=null;st.textContent='Trace the object contour for component N'+nodeIndex+'.';render();
+  cfgObj=collect();linkedAction={type:'part',patternIndex,nodeIndex};selectionPolygon=null;linkPreview=null;st.textContent=t2('Обведите контур объекта для компонента N'+nodeIndex+'.','Trace the object contour for component N'+nodeIndex+'.');render();
 }
 function assignLinkedPartFromSelection(patternIndex,nodeIndex){
-  if(!selectionPolygon||selectionPolygon.length<3){st.textContent='Trace the component contour first.';return;}
+  if(!selectionPolygon||selectionPolygon.length<3){st.textContent=t2('Сначала обведите контур компонента.','Trace the component contour first.');return;}
   cfgObj=collect();const node=cfgObj.blob_detection.multicolor_patterns[patternIndex].nodes[nodeIndex],colorId=(node.blob_id||[])[0];
   document.getElementById('blobPattern').value=colorId;linkedPoints[patternIndex]=linkedPoints[patternIndex]||{};
   const center=polygonCenter(selectionPolygon);linkedPoints[patternIndex][nodeIndex]={x:center.x/selectionCanvas.width,y:center.y/selectionCanvas.height};
-  linkedAction=null;configureBlobFromSelection();selectionPolygon=null;st.textContent='Component N'+nodeIndex+' assigned to blob pattern '+colorId+'.';drawSelection();
+  linkedAction=null;configureBlobFromSelection();selectionPolygon=null;st.textContent=t2('Компонент N'+nodeIndex+' назначен цветовому шаблону '+colorId+'; шаблон перенастроен по контуру.','Component N'+nodeIndex+' assigned to blob pattern '+colorId+'; the pattern was reconfigured from the contour.');drawSelection();
 }
 function startLinkedLine(patternIndex){
-  cfgObj=collect();const points=linkedPoints[patternIndex]||{};if(Object.keys(points).length<2){st.textContent='Assign at least two components on the video first.';return;}
-  linkedAction={type:'link',patternIndex};selectionPolygon=null;st.textContent='Draw a line from one assigned component to another.';render();
+  cfgObj=collect();const points=linkedPoints[patternIndex]||{};if(Object.keys(points).length<2){st.textContent=t2('Сначала назначьте на видео хотя бы два компонента.','Assign at least two components on the video first.');return;}
+  linkedAction={type:'link',patternIndex};selectionPolygon=null;st.textContent=t2('Проведите линию от одного назначенного компонента к другому.','Draw a line from one assigned component to another.');render();
 }
 function nearestLinkedNode(patternIndex,point){let result=null,best=45;const points=linkedPoints[patternIndex]||{};
   Object.entries(points).forEach(([id,p])=>{const distance=Math.hypot(point.x-p.x*selectionCanvas.width,point.y-p.y*selectionCanvas.height);if(distance<best){best=distance;result=Number(id);}});return result;}
 function finishLinkedLine(start,end){
   const patternIndex=linkedAction.patternIndex,first=nearestLinkedNode(patternIndex,start),second=nearestLinkedNode(patternIndex,end);linkedAction=null;
-  if(first===null||second===null){st.textContent='Start and finish the line on assigned component markers.';render();return;}
-  if(first===second){st.textContent='A component cannot be linked to itself.';render();return;}
+  if(first===null||second===null){st.textContent=t2('Начните и закончите линию на маркерах назначенных компонентов.','Start and finish the line on assigned component markers.');render();return;}
+  if(first===second){st.textContent=t2('Компонент нельзя связать сам с собой.','A component cannot be linked to itself.');render();return;}
   cfgObj=collect();const pattern=cfgObj.blob_detection.multicolor_patterns[patternIndex],a=Math.min(first,second),b=Math.max(first,second),id=a+'-'+b,points=linkedPoints[patternIndex];
   let link=pattern.links.find(item=>item.id===id);if(!link){link=linkedDefaults().link(a,b);pattern.links.push(link);}
   const image=document.getElementById('src'),dx=(points[b].x-points[a].x)*image.naturalWidth,dy=(points[b].y-points[a].y)*image.naturalHeight;
@@ -591,18 +752,18 @@ function finishLinkedLine(start,end){
   link.length_absolute={min:Math.max(0,length*.75),max:length*1.25,goal:length,weight:255};
   link.angle_absolute={min:Math.max(0,angle-15),max:Math.min(180,angle+15),goal:angle,weight:255};link.threshold=.7;
   if(id==='0-1'){pattern.links=pattern.links.filter(item=>item!==link);pattern.links.unshift(link);}
-  st.textContent='Link '+id+' configured: '+Math.round(length)+' px, '+Math.round(angle)+'°.';render();
+  st.textContent=t2('Связь '+id+' настроена: '+Math.round(length)+' пикс, '+Math.round(angle)+'°.','Link '+id+' configured: '+Math.round(length)+' px, '+Math.round(angle)+'°.');render();
 }
 function addLinkedNode(patternIndex){syncLinkedEdit(blob=>{
   const pattern=blob.multicolor_patterns[patternIndex];
-  if(pattern.nodes.length>=5){st.textContent='A linked object may contain at most 5 blobs.';return;}
+  if(pattern.nodes.length>=5){st.textContent=t2('Связанный объект может содержать не более 5 blobs.','A linked object may contain at most 5 blobs.');return;}
   const id=pattern.nodes.length,colors=blob.one_color_patterns||[];
   pattern.nodes.push(linkedDefaults().node(id));
   if(colors.length)pattern.nodes[id].blob_id=[colors[Math.min(id,colors.length-1)].id];
 });}
 function removeLinkedNode(patternIndex,nodeIndex){syncLinkedEdit(blob=>{
   const pattern=blob.multicolor_patterns[patternIndex];
-  if(pattern.nodes.length<=2){st.textContent='A linked object must contain at least two blobs.';return;}
+  if(pattern.nodes.length<=2){st.textContent=t2('Связанный объект должен содержать не менее двух blobs.','A linked object must contain at least two blobs.');return;}
   pattern.nodes.splice(nodeIndex,1);pattern.nodes.forEach((node,index)=>node.id=index);
   pattern.links=pattern.links.map(link=>{const ids=link.id.split('-').map(Number);if(ids.includes(nodeIndex))return null;
     link.id=(ids[0]-(ids[0]>nodeIndex?1:0))+'-'+(ids[1]-(ids[1]>nodeIndex?1:0));return link;}).filter(Boolean);
@@ -610,11 +771,11 @@ function removeLinkedNode(patternIndex,nodeIndex){syncLinkedEdit(blob=>{
 function addLinkedRelation(patternIndex){syncLinkedEdit(blob=>{
   const pattern=blob.multicolor_patterns[patternIndex];if(pattern.nodes.length<2)return;
   for(let a=0;a<pattern.nodes.length;a++)for(let b=a+1;b<pattern.nodes.length;b++)if(!pattern.links.some(link=>link.id===a+'-'+b)){pattern.links.push(linkedDefaults().link(a,b));return;}
-  st.textContent='All component pairs are already linked.';
+  st.textContent=t2('Все пары компонентов уже связаны.','All component pairs are already linked.');
 });}
 function updateLinkedRelation(patternIndex,linkIndex,side,value){syncLinkedEdit(blob=>{
   const link=blob.multicolor_patterns[patternIndex].links[linkIndex],ids=link.id.split('-').map(Number);ids[side]=Number(value);
-  if(ids[0]===ids[1]){st.textContent='A component cannot be linked to itself.';return;}link.id=ids.join('-');
+  if(ids[0]===ids[1]){st.textContent=t2('Компонент нельзя связать сам с собой.','A component cannot be linked to itself.');return;}link.id=ids.join('-');
 });}
 function renderLinkedBlobEditor(parent){
   const blob=cfgObj.blob_detection;if(!blob)return;
@@ -623,12 +784,12 @@ function renderLinkedBlobEditor(parent){
     const section=el('details');section.open=true;const summary=el('summary');summary.textContent=(language==='ru'?'Составной объект ':'Composite object ')+pattern.id+' — '+pattern.nodes.length+(language==='ru'?' блобов, ':' blobs, ')+pattern.links.length+(language==='ru'?' связей':' links');section.appendChild(summary);
     const body=el('div','body'),countRow=el('div','row'),countLabel=el('label');countLabel.textContent=tr('components');countRow.appendChild(countLabel);
     const count=el('input');count.type='number';count.min='2';count.max='5';count.value=pattern.nodes.length;count.onchange=()=>setLinkedNodeCount(patternIndex,count.value);countRow.appendChild(count);body.appendChild(countRow);
-    const guide=el('div','hint');guide.textContent=language==='ru'?'1. Задайте число компонентов. 2. Выберите каждый компонент на исходном видео. 3. Проведите связи между назначенными маркерами.':'1. Set component count. 2. Select each component on the source video. 3. Draw links between assigned markers.';body.appendChild(guide);
+    const guide=el('div','hint');guide.textContent=language==='ru'?'1. Задайте число компонентов. 2. Обведите каждый компонент на исходном видео через «Выбрать на видео» — это настроит его цветовой шаблон (как «Настроить blob по выделенному контуру») и запомнит положение. 3. Проведите связи между назначенными маркерами.':'1. Set component count. 2. Trace each component on the source video via "Select on video": it configures its color pattern (like "Configure blob from selected contour") and remembers the position. 3. Draw links between assigned markers.';body.appendChild(guide);
     const grid=el('div','linkedGrid');
     pattern.nodes.forEach((node,nodeIndex)=>{const card=el('div','linkedCard'),caption=el('div');caption.textContent=(language==='ru'?'Компонент ':'Component ')+nodeIndex+(nodeIndex===0?(language==='ru'?' (базовый)':' (base)'):'');card.appendChild(caption);
       const select=el('select');(blob.one_color_patterns||[]).forEach(color=>{const option=el('option');option.value=color.id;option.textContent=(language==='ru'?'Шаблон блоба ':'Blob pattern ')+color.id+(color.enabled===false?(language==='ru'?' (отключён)':' (disabled)'):'');option.selected=(node.blob_id||[]).includes(color.id);select.appendChild(option);});
       select.title=language==='ru'?'Назначьте шаблон цвета или блоба для этого компонента.':'Assign the detected color/blob pattern used by this component.';select.onchange=()=>syncLinkedEdit(b=>b.multicolor_patterns[patternIndex].nodes[nodeIndex].blob_id=[Number(select.value)]);card.appendChild(select);
-      const pick=el('button',linkedAction&&linkedAction.type==='part'&&linkedAction.patternIndex===patternIndex&&linkedAction.nodeIndex===nodeIndex?'selecting':'');pick.textContent=tr('selectVideo');pick.onclick=()=>startLinkedPartSelection(patternIndex,nodeIndex);card.appendChild(pick);
+      const pick=el('button',linkedAction&&linkedAction.type==='part'&&linkedAction.patternIndex===patternIndex&&linkedAction.nodeIndex===nodeIndex?'selecting':'');pick.textContent=tr('selectVideo');pick.title=tr('selectVideoHint');pick.onclick=()=>startLinkedPartSelection(patternIndex,nodeIndex);card.appendChild(pick);
       const remove=el('button','danger');remove.textContent=tr('remove');remove.disabled=pattern.nodes.length<=2||nodeIndex<2;remove.title=nodeIndex<2?(language==='ru'?'Компоненты 0 и 1 задают базовую связь.':'Components 0 and 1 define the base link.'):(language==='ru'?'Удалить компонент и его связи.':'Remove this component and its links.');remove.onclick=()=>removeLinkedNode(patternIndex,nodeIndex);card.appendChild(remove);grid.appendChild(card);});
     body.appendChild(grid);const addNode=el('button');addNode.textContent=language==='ru'?'+ Добавить компонент':'+ Add component';addNode.disabled=pattern.nodes.length>=5;addNode.onclick=()=>addLinkedNode(patternIndex);body.appendChild(addNode);
     const linksTitle=el('div');linksTitle.textContent=language==='ru'?'Пространственные связи':'Spatial links';linksTitle.style.marginTop='8px';body.appendChild(linksTitle);
@@ -642,6 +803,7 @@ function renderLinkedBlobEditor(parent){
 }
 function buildForm(obj,path,parent,open){
   for(const k of Object.keys(obj)){
+    if(path.length===3&&path[0]==='blob_detection'&&path[1]==='one_color_patterns'&&(k==='color_model'||legacyBlobColorFields.includes(k)))continue;
     const v=obj[k], p=path.concat([k]);
     const isObj=v&&typeof v==='object'&&!Array.isArray(v);
     const isObjArr=Array.isArray(v)&&v.some(x=>x&&typeof x==='object');
@@ -664,6 +826,7 @@ function buildForm(obj,path,parent,open){
   }
 }
 function render(){
+  normalizeConfig(cfgObj);
   const rawMode=document.getElementById('raw').checked;
   document.getElementById('cfg').style.display=rawMode?'':'none';
   document.getElementById('form').style.display=rawMode?'none':'';
@@ -699,14 +862,16 @@ function collect(){
 function normalizeConfig(config){
   (((config||{}).blob_detection||{}).one_color_patterns||[]).forEach(pattern=>{
     if(pattern.enabled===undefined)pattern.enabled=true;
+    normalizeBlobColor(pattern);
   });
   return config;
 }
 function load(){fetch('/config').then(r=>r.json()).then(j=>{
   cfgObj=normalizeConfig(j);language=(j.general_params||{}).ui_language==='en'?'en':'ru';cur=(j.general_params||{}).processing_mode||cur;applyLocalization();mark();render();});}
 function current(){
+  if(!document.getElementById('raw').checked){const invalid=[...document.querySelectorAll('.blobColorEditor input')].find(i=>!i.checkValidity());if(invalid){invalid.reportValidity();return null;}}
   if(document.getElementById('raw').checked){
-    try{return JSON.parse(document.getElementById('cfg').value);}
+    try{return normalizeConfig(JSON.parse(document.getElementById('cfg').value));}
     catch(e){st.textContent='невалидный json: '+e.message;return null;}
   }
   return collect();
@@ -725,36 +890,16 @@ function adminPost(body){fetch('/admin',{method:'POST',headers:admHeaders(),body
   .then(r=>r.text()).then(adminShow);}
 function adminNetwork(){try{adminPost(JSON.parse(admNet.value));}catch(e){adminShow(e.message);}}
 load();
-let uartLogPaused=false;
-async function pollUartLog(){
-  const panel=document.getElementById('uartLogPanel');
-  try {
-    if(panel.open&&!uartLogPaused){
-      const response=await fetch('/uart/rx-log',{cache:'no-store'});
-      if(!response.ok)throw new Error('HTTP '+response.status);
-      const log=await response.json();
-      document.getElementById('uartLogStatus').textContent=
-        `${log.state} ${log.device} | RX bytes=${log.bytes}, packets=${log.packets}`;
-      const raw=document.getElementById('uartLogRaw').checked;
-      const out=document.getElementById('uartLogOutput');
-      const atBottom=out.scrollHeight-out.scrollTop-out.clientHeight<30;
-      out.textContent=log.entries.filter(e=>raw||e.kind==='PACKET').map(e=>
-        `${new Date(e.time_ms).toLocaleTimeString()}.${String(e.time_ms%1000).padStart(3,'0')} #${e.sequence} ${e.kind} ${e.detail}\n${e.hex}`
-      ).join('\n')||'No received packets / Нет принятых пакетов';
-      if(atBottom)out.scrollTop=out.scrollHeight;
-    }
-  }catch(error){document.getElementById('uartLogStatus').textContent='UART log: '+error.message;}
-  finally{setTimeout(pollUartLog,1000);}
-}
-pollUartLog();
 </script></body></html>)HTML";
 
-static bool sendAll(int socketFd, const char* data, size_t size)
+using platform::socket_t;
+
+static bool sendAll(socket_t socketFd, const char* data, size_t size)
 {
     while (size > 0)
     {
-        ssize_t sent = send(socketFd, data, size, MSG_NOSIGNAL);
-        if (sent < 0 && errno == EINTR)
+        const long sent = platform::socketSend(socketFd, data, size);
+        if (sent < 0 && platform::socketInterrupted(platform::socketError()))
             continue;
         if (sent <= 0)
             return false;
@@ -764,7 +909,7 @@ static bool sendAll(int socketFd, const char* data, size_t size)
     return true;
 }
 
-static void sendResp(int c, const char* type, const std::string& body)
+static void sendResp(socket_t c, const char* type, const std::string& body)
 {
     char hdr[256];
     int k = snprintf(hdr, sizeof(hdr),
@@ -775,7 +920,50 @@ static void sendResp(int c, const char* type, const std::string& body)
         sendAll(c, body.data(), body.size());
 }
 
-static void sendMjpegStream(int c, bool source)
+// Ответ с произвольным статусом и дополнительными заголовками
+static void sendReply(socket_t c, int status, const char* type, const std::string& body,
+                      const std::string& extraHeaders = "")
+{
+    const char* reason = status == 200 ? "OK" : status == 400 ? "Bad Request"
+                       : status == 404 ? "Not Found" : status == 409 ? "Conflict"
+                       : status == 413 ? "Payload Too Large" : status == 507 ? "Insufficient Storage"
+                       : "Error";
+    std::string hdr = "HTTP/1.0 " + std::to_string(status) + " " + reason +
+                      "\r\nContent-Type: " + type + "\r\nContent-Length: " +
+                      std::to_string(body.size()) + "\r\n" + extraHeaders +
+                      "Connection: close\r\n\r\n";
+    if (sendAll(c, hdr.data(), hdr.size()))
+        sendAll(c, body.data(), body.size());
+}
+
+// Потоковая отдача файла (zip датасета, миниатюры) кусками по 64 KiB
+static void sendFile(socket_t c, const char* type, const std::string& path,
+                     const std::string& extraHeaders)
+{
+    std::ifstream in(path, std::ios::binary);
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (!in || error)
+    {
+        sendReply(c, 404, "application/json", R"({"error":"file not found"})");
+        return;
+    }
+    std::string hdr = std::string("HTTP/1.0 200 OK\r\nContent-Type: ") + type +
+                      "\r\nContent-Length: " + std::to_string(size) + "\r\n" + extraHeaders +
+                      "Connection: close\r\n\r\n";
+    if (!sendAll(c, hdr.data(), hdr.size()))
+        return;
+    std::vector<char> buffer(64 * 1024);
+    while (in)
+    {
+        in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const std::streamsize got = in.gcount();
+        if (got > 0 && !sendAll(c, buffer.data(), static_cast<size_t>(got)))
+            return;
+    }
+}
+
+static void sendMjpegStream(socket_t c, bool source)
 {
     struct ClientGuard
     {
@@ -823,31 +1011,35 @@ static void sendMjpegStream(int c, bool source)
     }
 }
 
+static constexpr int kControlPort = 8081;
+
 static void controlServer(int port)
 {
-    int sfd = socket(AF_INET, SOCK_STREAM, 0);
-    int one = 1;
-    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    platform::socketsInit();
+    const socket_t sfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (!platform::socketValid(sfd))
+    {
+        std::cerr << platform::socketErrorText("control socket") << std::endl;
+        return;
+    }
+    platform::socketSetReuseAddress(sfd);
     struct sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons(port);
     a.sin_addr.s_addr = INADDR_ANY;
     if (bind(sfd, (struct sockaddr*)&a, sizeof(a)) || listen(sfd, 16))
     {
-        perror("control bind/listen");
+        std::cerr << platform::socketErrorText("control bind/listen") << std::endl;
         return;
     }
     std::cout << "control UI: http://<ip>:" << port << "/" << std::endl;
 
     for (;;)
     {
-        int c = accept(sfd, nullptr, nullptr);
-        if (c < 0)
+        const socket_t c = accept(sfd, nullptr, nullptr);
+        if (!platform::socketValid(c))
             continue;
-        timeval sendTimeout{};
-        sendTimeout.tv_sec = 2;
-        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
-        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &sendTimeout, sizeof(sendTimeout));
+        platform::socketSetTimeouts(c, 2000);
 
         std::thread([c]() {
 
@@ -858,7 +1050,7 @@ static void controlServer(int port)
         long contentLen = 0;
         while (req.size() < 256 * 1024)
         {
-            ssize_t n = read(c, buf, sizeof(buf));
+            const long n = platform::socketRecv(c, buf, sizeof(buf));
             if (n <= 0)
                 break;
             req.append(buf, n);
@@ -880,7 +1072,7 @@ static void controlServer(int port)
         if (gTraining && TrainingService::matches(req))
         {
             gTraining->handle(req, bodyStart, c);
-            close(c);
+            platform::socketClose(c);
             return;
         }
 
@@ -963,7 +1155,7 @@ static void controlServer(int port)
                 {
                     sendResp(c, "application/json",
                              R"({"error":"admin token is required to change system_admin"})");
-                    close(c);
+                    platform::socketClose(c);
                     return;
                 }
 #endif
@@ -1059,16 +1251,66 @@ static void controlServer(int port)
             else
                 sendResp(c, "text/plain", "source is not ready\n");
         }
-        else if (req.compare(0, 17, "GET /uart/rx-log ") == 0)
+        else if (startsWith(req, "GET /uart/rx-log ") ||
+                 startsWith(req, "GET /uart/tx-log "))
         {
-            const auto snapshot = UartRxLog::instance().snapshot();
+            const auto snapshot = startsWith(req, "GET /uart/tx-log ")
+                ? UartTxLog::instance().snapshot() : UartRxLog::instance().snapshot();
             nlohmann::json entries = nlohmann::json::array();
             for (const auto& entry : snapshot.entries)
                 entries.push_back({{"sequence", entry.sequence}, {"time_ms", entry.timeMs},
                     {"kind", entry.kind}, {"detail", entry.detail}, {"hex", entry.hex}});
             nlohmann::json body = {{"state", snapshot.state}, {"device", snapshot.device},
-                {"bytes", snapshot.bytes}, {"packets", snapshot.packets}, {"entries", entries}};
-            sendResp(c, "application/json", body.dump());
+                {"bytes", snapshot.bytes}, {"packets", snapshot.packets},
+                {"counters", snapshot.counters}, {"last_error", snapshot.lastError},
+                {"entries", entries}};
+            // байты из UART не обязаны быть UTF-8 (detail/hex — ASCII, но на всякий случай)
+            sendResp(c, "application/json",
+                     body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+        }
+        else if (startsWith(req, "GET /dev/tests ") || startsWith(req, "POST /dev/tests/run "))
+        {
+#if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)
+            if (!gSystemAdmin || !gSystemAdmin->authorized(req))
+            {
+                sendReply(c, 401, "application/json",
+                          "{\"error\":\"admin token is required for developer tests\"}");
+                platform::socketClose(c);
+                return;
+            }
+#endif
+            if (startsWith(req, "GET /dev/tests "))
+                sendResp(c, "application/json", self_test::list().dump());
+            else
+            {
+                try
+                {
+                    const nlohmann::json request = bodyStart != std::string::npos &&
+                        req.size() > bodyStart
+                        ? nlohmann::json::parse(req.substr(bodyStart)) : nlohmann::json::object();
+                    self_test::Context context;
+                    context.httpPort = kControlPort;
+                    context.allowHardware = request.value("allow_hardware", false);
+                    context.uartPort = [] {
+                        const auto transports = currentTransports();
+                        if (!transports)
+                            return self_test::UartPort{};
+                        const auto port = transports->uartPort();
+                        return self_test::UartPort{port.device, port.protocol, port.baud};
+                    };
+                    {
+                        std::lock_guard<std::mutex> lock(gTransportsMutex);
+                        context.config = {{"transports", gTransportsSection}};
+                    }
+                    sendResp(c, "application/json", self_test::run(
+                        request.value("ids", std::vector<std::string>{}), context).dump());
+                }
+                catch (const std::exception& e)
+                {
+                    sendReply(c, 400, "application/json",
+                              nlohmann::json{{"error", e.what()}}.dump());
+                }
+            }
         }
         else if (req.compare(0, 12, "GET /config ") == 0)
         {
@@ -1081,7 +1323,7 @@ static void controlServer(int port)
         {
             sendResp(c, "text/html; charset=utf-8", kPage);
         }
-        close(c);
+        platform::socketClose(c);
         }).detach();
     }
 }
@@ -1098,7 +1340,10 @@ int main(int argc, char** argv)
     int cameraHeight = 480;
     int cameraFps = 15;
     bool cameraMjpeg = false;
-    std::string dumpDir = "/tmp";
+    std::error_code tempError;
+    std::string dumpDir = std::filesystem::temp_directory_path(tempError).string();
+    if (tempError || dumpDir.empty())
+        dumpDir = "/tmp";
     for (int i = 1; i < argc; ++i)
     {
         if (!strcmp(argv[i], "--dump") && i + 1 < argc)
@@ -1156,7 +1401,7 @@ int main(int argc, char** argv)
     std::cout << "shm source: " << source.width() << "x" << source.height() << std::endl;
 #elif defined(HOST_WEB_UI)
 #ifdef HOST_CAMERA_SOURCE
-    CameraSource source(cameraDevice, cv::CAP_V4L2, cameraWidth, cameraHeight,
+    CameraSource source(cameraDevice, kDefaultCameraBackend, cameraWidth, cameraHeight,
                         cameraFps, cameraMjpeg);
     if (!source.isOpened())
     {
@@ -1185,9 +1430,6 @@ int main(int argc, char** argv)
     auto t0 = std::chrono::steady_clock::now();
     long frames = 0;
     double currentFps = 0.0;
-#if defined(MTV3_BOARD) || defined(RASPBERRY_CM5) || defined(HOST_WEB_UI)
-    std::unique_ptr<TransportManager> transports;
-#endif
     Pipeline pipeline(source, manager, [&](const ProcessedItem& item) {
         ++frames;
         updatePreview(item.frame, item.result);
@@ -1215,7 +1457,7 @@ int main(int argc, char** argv)
             cv::imwrite(dumpDir + "/last_src.jpg", item.frame);
         }
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5) || defined(HOST_WEB_UI)
-        if (transports)
+        if (const auto transports = currentTransports())
         {
             VisionFrame transportFrame;
             transportFrame.frameId = item.frameId;
@@ -1269,6 +1511,7 @@ int main(int argc, char** argv)
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)
             gSystemAdmin = std::make_unique<SystemAdmin>(j);
 #endif
+            requestTransportReload(j);
             return "";
         }
         catch (const std::exception& e)
@@ -1281,8 +1524,7 @@ int main(int argc, char** argv)
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)
     gSystemAdmin = std::make_unique<SystemAdmin>(reader.getRawConfig());
 #endif
-    transports = std::make_unique<TransportManager>(
-        reader.getRawConfig(), [](uint8_t detectorCode) -> bool {
+    const TransportManager::DetectorCallback detectorCallback = [](uint8_t detectorCode) -> bool {
             const char* mode = nullptr;
             switch (detectorCode)
             {
@@ -1307,7 +1549,17 @@ int main(int argc, char** argv)
             {
                 return false;
             }
-        });
+        };
+    {
+        std::lock_guard<std::mutex> lock(gTransportsMutex);
+        gTransportsSection = reader.getRawConfig().value("transports", nlohmann::json::object());
+    }
+    auto initialTransports = std::make_shared<TransportManager>(
+        reader.getRawConfig(), detectorCallback);
+    {
+        std::lock_guard<std::mutex> lock(gTransportsMutex);
+        gTransports = std::move(initialTransports);
+    }
 #endif
 
     // Режим обучения: запись кадров, датасеты, запуск обучения, развёртывание
@@ -1346,14 +1598,16 @@ int main(int argc, char** argv)
     // Вахтёр: правка config.json руками/по сети применяется без рестарта
     std::atomic<bool> ctlRun{true};
     std::thread watcher([&] {
-        time_t last = cfgMtime(gConfigPath.c_str());
+        int64_t last = cfgMtime(gConfigPath);
         while (ctlRun)
         {
-            sleep(1);
-            time_t m = cfgMtime(gConfigPath.c_str());
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            const int64_t m = cfgMtime(gConfigPath);
             if (m == 0 || m == last)
                 continue;
             last = m;
+            if (m == gOwnSaveMtime.load())
+                continue;                       // сохранил сам сервер — уже применено
             ConfigReader r2;
             if (!r2.loadFromFile(gConfigPath))
                 continue;
@@ -1372,8 +1626,37 @@ int main(int argc, char** argv)
             }
         }
     });
+    // Пересоздание транспортов после смены секции transports
+    std::thread transportSupervisor([&] {
+        std::unique_lock<std::mutex> lock(gTransportsMutex);
+        while (ctlRun)
+        {
+            gTransportsChanged.wait_for(lock, std::chrono::seconds(1),
+                                        [] { return gTransportsReloadPending; });
+            if (!gTransportsReloadPending)
+                continue;
+            const nlohmann::json config = gTransportsPending;
+            gTransportsReloadPending = false;
+            std::shared_ptr<TransportManager> old = std::move(gTransports);
+            gTransports.reset();
+            lock.unlock();
+            // кадр может ещё публиковаться: порт закрывается только после него,
+            // иначе новый транспорт не откроет занятый порт
+            while (old && old.use_count() > 1)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            old.reset();
+            auto fresh = std::make_shared<TransportManager>(config, detectorCallback);
+            std::cout << "transports restarted after config change" << std::endl;
+            UartTxLog::instance().event("INFO", "Transports restarted after a config change");
+            UartRxLog::instance().event("INFO", "Transports restarted after a config change");
+            lock.lock();
+            // пришёл ещё более новый конфиг — цикл сразу пересоздаст снова;
+            // уничтожать здесь под mutex нельзя: поток DXL в gApply ждёт его
+            gTransports = std::move(fresh);
+        }
+    });
     startPreviewEncoder();
-    std::thread control(controlServer, 8081);
+    std::thread control(controlServer, kControlPort);
     control.detach();
 #endif
 
@@ -1383,7 +1666,15 @@ int main(int argc, char** argv)
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5) || defined(HOST_WEB_UI)
     ctlRun = false;
     watcher.join();
+    transportSupervisor.join();
+    std::shared_ptr<TransportManager> lastTransports;
+    {
+        std::lock_guard<std::mutex> lock(gTransportsMutex);
+        lastTransports = std::move(gTransports);
+    }
+    lastTransports.reset();         // вне mutex: см. transportSupervisor
     stopPreviewEncoder();
+    gTraining.reset();
 #endif
 
     source.release();
