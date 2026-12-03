@@ -5,6 +5,9 @@
 // tests/dev_mode_ui.test.cjs (извлекает блок DEVJS и гоняет в node:vm).
 R"DEVJS(
 // --- чистые хелперы (без DOM) ---
+// Язык интерфейса: основной скрипт страницы записывает сюда 'ru' или 'en'.
+var seesharpLanguage='ru';
+function ui2(ru,en){return seesharpLanguage==='en'?en:ru;}
 function uartEntryVisible(entry,showRaw){return showRaw||entry.kind!=='BYTES';}
 function uartLogSummary(log,direction){
   const counters=Object.entries(log.counters||{}).map(([k,v])=>k+'='+v).join(', ');
@@ -20,12 +23,19 @@ function devModeEnabled(search,stored){
   return match?match[1]==='1':stored==='1';
 }
 function devRunSummary(report){
-  if(!report||!Array.isArray(report.results))return 'Invalid response / Некорректный ответ';
+  if(!report||!Array.isArray(report.results))return ui2('Некорректный ответ','Invalid response');
   return `PASS ${report.passed} · FAIL ${report.failed} · SKIP ${report.skipped}`;
 }
 function devResultClass(status){return {PASS:'pass',FAIL:'fail',SKIP:'skip'}[status]||'';}
 
 // --- DOM ---
+// Элементы с data-ru/data-en (и data-ru-title/data-en-title) показывают текст
+// выбранного языка; localizeStatic() вызывается при каждой смене языка.
+function localizeStatic(){
+  document.querySelectorAll('[data-ru]').forEach(e=>{e.textContent=ui2(e.dataset.ru,e.dataset.en);});
+  document.querySelectorAll('[data-ru-title]').forEach(e=>{e.title=ui2(e.dataset.ruTitle,e.dataset.enTitle);});
+}
+function setUiText(element,ru,en){element.dataset.ru=ru;element.dataset.en=en;element.textContent=ui2(ru,en);}
 function setupDevMode(){
   const toggle=document.getElementById('devMode'),panel=document.getElementById('devPanel');
   const table=document.getElementById('devTests'),status=document.getElementById('devStatus');
@@ -51,7 +61,7 @@ function setupDevMode(){
       row.insertCell().textContent=test.kind;
       const title=row.insertCell();title.textContent=test.title;title.title=test.id;
       const result=row.insertCell();result.dataset.result=test.id;
-      const again=document.createElement('button');again.textContent='▶';again.title='Run / Запустить';
+      const again=document.createElement('button');again.textContent='▶';again.dataset.ruTitle='Запустить';again.dataset.enTitle='Run';again.title=ui2('Запустить','Run');
       again.onclick=()=>run([test.id]);row.insertCell().appendChild(again);
       showResult(test.id);
     });
@@ -65,19 +75,19 @@ function setupDevMode(){
     cell.append(badge,` ${r.duration_ms} ms — ${r.message}`);
   }
   async function loadTests(){
-    status.textContent='Loading / Загрузка…';
-    try{renderTests((await request('/dev/tests')).tests);loaded=true;status.textContent='';}
-    catch(error){status.textContent='Tests / Тесты: '+error.message;}
+    setUiText(status,'Загрузка…','Loading…');
+    try{renderTests((await request('/dev/tests')).tests);loaded=true;setUiText(status,'','');}
+    catch(error){setUiText(status,'Тесты: '+error.message,'Tests: '+error.message);}
   }
   async function run(ids){
-    status.textContent='Running / Выполняется…';
+    setUiText(status,'Выполняется…','Running…');
     table.querySelectorAll('button').forEach(b=>b.disabled=true);
     try{
       const report=await request('/dev/tests/run',{method:'POST',headers:Object.assign({'Content-Type':'application/json'},headers()),
         body:JSON.stringify({ids,allow_hardware:hardware.checked})});
       report.results.forEach(r=>{results[r.id]=r;showResult(r.id);});
-      status.textContent=devRunSummary(report);
-    }catch(error){status.textContent='Run / Запуск: '+error.message;}
+      delete status.dataset.ru;delete status.dataset.en;status.textContent=devRunSummary(report);
+    }catch(error){setUiText(status,'Запуск: '+error.message,'Run: '+error.message);}
     finally{table.querySelectorAll('button').forEach(b=>b.disabled=false);}
   }
   function apply(){

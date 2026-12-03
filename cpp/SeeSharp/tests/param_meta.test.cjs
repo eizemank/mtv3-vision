@@ -82,4 +82,10 @@ c=control('white_balance_bgr',[1,1,1],['general_params','white_balance_bgr']);
 assert.equal(c.type,'text');assert.equal(c.dataset.t,'a');assert.equal(c.dataset.num,'1');
 c=control('debug_mode',true,['general_params','debug_mode']);
 assert.equal(c.type,'checkbox');assert.equal(c.dataset.t,'b');
+// Подсказка и курсор «?» — только на тексте подписи и только при наличии описания
+let row=fieldRow('debug_mode',true,['general_params','debug_mode']),caption=row.children[0].children[0];
+assert.equal(caption.className,'help');assert.equal(caption.title,'hint debug_mode JSON key: debug_mode');assert.equal(row.children[0].title,undefined);
+rowContext.fieldHint=()=>'';
+row=fieldRow('debug_mode',true,['general_params','debug_mode']);caption=row.children[0].children[0];
+assert.equal(caption.className,undefined);assert.equal(caption.title,undefined);assert.equal(row.children[1].title,'JSON key: debug_mode');
 console.log('fieldRow tests: PASS');

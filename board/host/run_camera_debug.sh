@@ -16,6 +16,7 @@ CAMERA_WIDTH=${SEESHARP_CAMERA_WIDTH:-640}
 CAMERA_HEIGHT=${SEESHARP_CAMERA_HEIGHT:-480}
 CAMERA_FPS=${SEESHARP_CAMERA_FPS:-15}
 CAMERA_MJPEG=true
+WEB_PREVIEW=true
 DOWNLOAD_YOLO=false
 
 while [ "$#" -gt 0 ]; do
@@ -27,8 +28,11 @@ while [ "$#" -gt 0 ]; do
         --height) CAMERA_HEIGHT=$2; shift 2 ;;
         --fps) CAMERA_FPS=$2; shift 2 ;;
         --no-mjpeg) CAMERA_MJPEG=false; shift ;;
+        --no-preview) WEB_PREVIEW=false; shift ;;
         --download-yolo) DOWNLOAD_YOLO=true; shift ;;
-        *) echo "Usage: $0 [--camera N] [--uart DEVICE] [--ws-port PORT] [--width PX] [--height PX] [--fps N] [--no-mjpeg] [--download-yolo]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--camera N] [--uart DEVICE] [--ws-port PORT] [--width PX] [--height PX] [--fps N] [--no-mjpeg] [--no-preview] [--download-yolo]" >&2
+           echo "  --no-mjpeg    capture format: do not request MJPEG from the camera (the web preview stays on)" >&2
+           echo "  --no-preview  turn the video preview in the web UI off" >&2; exit 2 ;;
     esac
 done
 
@@ -86,7 +90,7 @@ if [ ! -s "$BUILD/yolo11n.onnx" ] || [ ! -s "$BUILD/coco.names" ]; then
     echo "Run this launcher once with --download-yolo before selecting YOLO." >&2
 fi
 
-python3 - "$BUILD/config.json" "$UART" "$WS_PORT" <<'PY'
+python3 - "$BUILD/config.json" "$UART" "$WS_PORT" "$WEB_PREVIEW" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -109,13 +113,14 @@ for name in ("udp_metadata", "udp_video", "usb_stream", "uart_dxl"):
     if name in transports:
         transports[name]["enabled"] = False
 config["general_params"]["debug_mode"] = True
+config.setdefault("web_preview", {})["enabled"] = sys.argv[4] == "true"
 path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
 PY
 
 HOST_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 echo "Host camera: $CAMERA"
 echo "Capture: ${CAMERA_WIDTH}x${CAMERA_HEIGHT} @ ${CAMERA_FPS} FPS, MJPEG=$CAMERA_MJPEG"
-echo "Web UI: http://${HOST_IP:-127.0.0.1}:8081/"
+echo "Web UI: http://${HOST_IP:-127.0.0.1}:8081/ (video preview: $WEB_PREVIEW)"
 echo "Metadata: ws://${HOST_IP:-127.0.0.1}:$WS_PORT/metadata"
 echo "Binary UART: $UART @ 115200"
 cd "$BUILD"

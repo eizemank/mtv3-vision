@@ -286,16 +286,55 @@ static bool getPreviewJpeg(bool source, std::string& jpeg, uint64_t* sequence = 
     return true;
 }
 
+// nlohmann::json хранит ключи по алфавиту. Чтобы сохранение не перемешивало
+// config.json (и вместе с ним порядок параметров в веб-интерфейсе), ключи
+// записываются в том порядке, в каком они стоят в текущем файле; новые ключи
+// добавляются в конец своего объекта.
+static nlohmann::ordered_json preserveKeyOrder(const nlohmann::ordered_json& reference,
+                                               const nlohmann::json& value)
+{
+    if (value.is_object())
+    {
+        nlohmann::ordered_json result = nlohmann::ordered_json::object();
+        if (reference.is_object())
+            for (auto it = reference.begin(); it != reference.end(); ++it)
+                if (value.contains(it.key()))
+                    result[it.key()] = preserveKeyOrder(it.value(), value[it.key()]);
+        for (auto it = value.begin(); it != value.end(); ++it)
+            if (!result.contains(it.key()))
+                result[it.key()] = preserveKeyOrder(nlohmann::ordered_json(), it.value());
+        return result;
+    }
+    if (value.is_array())
+    {
+        nlohmann::ordered_json result = nlohmann::ordered_json::array();
+        for (size_t index = 0; index < value.size(); ++index)
+            result.push_back(preserveKeyOrder(
+                reference.is_array() && index < reference.size()
+                    ? reference[index] : nlohmann::ordered_json(),
+                value[index]));
+        return result;
+    }
+    return nlohmann::ordered_json(value);
+}
+
 // Атомарная запись: tmp -> fsync -> rename. На flash важно: обрыв питания
 // посреди записи не оставит обрезанный config.json.
 static std::string saveConfigAtomic(const nlohmann::json& j)
 {
+    nlohmann::ordered_json reference;
+    {
+        std::ifstream current(gConfigPath);
+        if (current)
+            reference = nlohmann::ordered_json::parse(current, nullptr, false);
+    }
+    const nlohmann::ordered_json ordered = preserveKeyOrder(reference, j);
     std::string tmp = gConfigPath + ".tmp";
     {
         std::ofstream o(tmp, std::ios::trunc);
         if (!o)
             return "не могу открыть " + tmp;
-        o << j.dump(2) << std::endl;
+        o << ordered.dump(2) << std::endl;
         o.flush();
         if (!o)
             return "ошибка записи " + tmp;
@@ -332,24 +371,26 @@ static std::string saveConfigAtomic(const nlohmann::json& j)
 static const char kPage[] = R"HTML(<!doctype html><html><head><meta charset="utf-8">
 <title>SeeSharp vision</title><style>
 body{font-family:sans-serif;background:#111;color:#eee;margin:12px}
-.layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,38%);gap:16px;align-items:start}
+.layout{clear:both;display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,38%);gap:16px;align-items:start}
 .side{position:sticky;top:8px;max-height:calc(100vh - 16px);overflow:auto}
 .actions{position:sticky;bottom:0;background:#111;padding:8px 0;border-top:1px solid #333;z-index:3}
-@media(max-width:1000px){.layout{grid-template-columns:1fr}.side{position:static;max-height:none;order:-1}.streams{grid-template-columns:1fr 1fr}}
+@media(max-width:1000px){.layout{grid-template-columns:1fr}.side{position:static;max-height:none;order:-1}.side .streams{grid-template-columns:1fr 1fr}.side .streams img{max-height:max(120px,55vh)}}
 button{margin:2px;padding:6px 12px;background:#333;color:#eee;border:1px solid #555;cursor:pointer}
 button:hover{background:#464}
 button.act{background:#464;border-color:#7a7}
 button.selecting{background:#075b75;border-color:#28b4ff}
 textarea{width:100%;height:320px;background:#181818;color:#9e9;font-family:monospace;font-size:12px}
-img{max-width:100%;border:1px solid #444}.streams{display:grid;grid-template-columns:1fr;gap:8px}.streams h4{margin:4px}#st{margin-left:10px;color:#fb0}
+img{max-width:100%;border:1px solid #444}.streams{display:grid;grid-template-columns:1fr;gap:8px}.streams h4{margin:4px}.streams>div{min-width:0}.streams img{box-sizing:border-box;width:auto;height:auto;max-height:max(120px,calc((100vh - 170px)/2))}#st{margin-left:10px;color:#fb0}
 .selectFrame{position:relative;display:inline-block;max-width:100%}.selectFrame img{display:block}.selectFrame canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
+.noVideo img,.noVideo canvas{display:none}.noVideoNote{display:none;padding:18px 8px;border:1px dashed #444;color:#888;font-size:13px}.noVideo .noVideoNote{display:block}
+#previewOff{display:none;margin:4px 0 10px;color:#888;font-size:13px}
 .blobSampler{display:flex;align-items:center;gap:8px;margin:6px 0 10px}.blobSampler input{width:55px;background:#222;color:#eee;border:1px solid #555;padding:4px}
 details{border:1px solid #383838;margin:6px 0;background:#161616}
 details>summary{padding:5px 8px;cursor:pointer;background:#1e1e1e;color:#cda;font-weight:bold}
 details details>summary{font-weight:normal;color:#9bd}
 .body{padding:4px 10px 8px}
 .row{display:flex;align-items:center;gap:8px;padding:2px 0}
-.row label{flex:0 0 260px;color:#bbb;font-size:13px;cursor:help}
+.row label{flex:0 0 260px;color:#bbb;font-size:13px}.row label .help{cursor:help;border-bottom:1px dotted #666}
 .row input[type=text],.row input[type=number]{background:#222;color:#eee;border:1px solid #555;padding:3px 6px;width:190px}
 .row select{background:#222;color:#eee;border:1px solid #555;padding:3px 6px;width:204px}
 .row input[type=color]{width:38px;height:28px;padding:1px;border:1px solid #555;background:#222;cursor:pointer}
@@ -366,7 +407,7 @@ details details>summary{font-weight:normal;color:#9bd}
 .pass{color:#8d8}.fail{color:#f88}.skip{color:#bb8}
 </style></head><body>
 <h3 id="appTitle">SeeSharp vision</h3><a id="trainLink" href="/train" style="float:right;color:#c9a7ff;border:1px solid #6d4bb0;padding:6px 12px;text-decoration:none">Обучение нейросети →</a><label><span id="languageLabel">Language</span> <select id="language" onchange="setLanguage(this.value)"><option value="ru">Русский</option><option value="en">English</option></select></label>
-<label class="hint"><input type="checkbox" id="devMode"> Developer mode / Режим разработчика</label>
+<label class="hint"><input type="checkbox" id="devMode"> <span data-ru="Режим разработчика" data-en="Developer mode">Режим разработчика</span></label>
 <div class="layout"><div class="main">
 <div id="modes"></div>
 <h4><span id="parametersTitle">Параметры</span> <span class="hint" id="parametersHint">(секция активного режима + общие)</span></h4>
@@ -380,52 +421,53 @@ details details>summary{font-weight:normal;color:#9bd}
 <div class="actions"><button id="applyButton" onclick="send('/apply')">Применить (до перезапуска)</button>
 <button id="saveButton" onclick="send('/config')">Сохранить (постоянно)</button>
 <button id="revertButton" onclick="revert()">Откатить к сохранённому</button><span id="st"></span></div>
-<details id="uartLogPanel"><summary>UART RX log / Журнал приёма UART</summary>
-<p>CM5 RX ← controller TX. BYTES: raw data; PACKET: DXL command or binary echo; INFO/WARN/ERROR: transport events. Last 200 entries.</p>
-<button id="uartLogPause">Pause / Пауза</button>
-<label><input id="uartLogRaw" type="checkbox">Show raw bytes / Показать байты</label>
-<div id="uartLogStatus" role="status">Откройте журнал для загрузки / Open log to load</div>
+<details id="uartLogPanel"><summary data-ru="Журнал приёма UART" data-en="UART RX log">Журнал приёма UART</summary>
+<p data-ru="Приём модуля ← передача контроллера. BYTES — сырые данные; PACKET — команда DXL или двоичное эхо; INFO/WARN/ERROR — события транспорта. Последние 200 записей." data-en="CM5 RX ← controller TX. BYTES: raw data; PACKET: DXL command or binary echo; INFO/WARN/ERROR: transport events. Last 200 entries.">Приём модуля ← передача контроллера. BYTES — сырые данные; PACKET — команда DXL или двоичное эхо; INFO/WARN/ERROR — события транспорта. Последние 200 записей.</p>
+<button id="uartLogPause" data-ru="Пауза" data-en="Pause">Пауза</button>
+<label><input id="uartLogRaw" type="checkbox"><span data-ru="Показать байты" data-en="Show raw bytes">Показать байты</span></label>
+<div id="uartLogStatus" role="status" data-ru="Откройте журнал для загрузки" data-en="Open the log to load it">Откройте журнал для загрузки</div>
 <pre id="uartLogOutput" style="max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
 </details>
-<details id="uartTxLogPanel"><summary>UART TX log / Журнал передачи UART</summary>
-<p>UART TX → controller RX. BYTES: written data; PACKET: DXL response or binary frame; INFO/WARN/ERROR: transport events. Last 200 entries.</p>
-<button id="uartTxLogPause">Pause / Пауза</button>
-<label><input id="uartTxLogRaw" type="checkbox">Show raw bytes / Показать байты</label>
-<div id="uartTxLogStatus" role="status">Откройте журнал для загрузки / Open log to load</div>
+<details id="uartTxLogPanel"><summary data-ru="Журнал передачи UART" data-en="UART TX log">Журнал передачи UART</summary>
+<p data-ru="Передача UART → приём контроллера. BYTES — записанные данные; PACKET — ответ DXL или двоичный кадр; INFO/WARN/ERROR — события транспорта. Последние 200 записей." data-en="UART TX → controller RX. BYTES: written data; PACKET: DXL response or binary frame; INFO/WARN/ERROR: transport events. Last 200 entries.">Передача UART → приём контроллера. BYTES — записанные данные; PACKET — ответ DXL или двоичный кадр; INFO/WARN/ERROR — события транспорта. Последние 200 записей.</p>
+<button id="uartTxLogPause" data-ru="Пауза" data-en="Pause">Пауза</button>
+<label><input id="uartTxLogRaw" type="checkbox"><span data-ru="Показать байты" data-en="Show raw bytes">Показать байты</span></label>
+<div id="uartTxLogStatus" role="status" data-ru="Откройте журнал для загрузки" data-en="Open the log to load it">Откройте журнал для загрузки</div>
 <pre id="uartTxLogOutput" style="max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
 </details>
-<details id="devPanel" open hidden><summary>Developer mode: self-tests / Режим разработчика: самотесты</summary><div class="body">
-<p class="hint">Tests run inside mainCV on the device. unit — pure protocol code; live — the running program (HTTP routes, UART port, TX); hardware — sends bytes to UART (TX↔RX jumper). On boards the admin token below is required.<br>
-Тесты выполняются внутри mainCV на устройстве. unit — код протоколов; live — работающая программа; hardware — посылает байты в UART (перемычка TX↔RX). На платах нужен токен администратора (ниже).</p>
-<label><input type="checkbox" id="devHardware"> Allow hardware tests / Разрешить аппаратные тесты</label>
-<div><button id="devRunAll">Run all / Запустить все</button><button id="devRunSelected">Run selected / Запустить выбранные</button><button id="devReload">Reload list / Обновить список</button></div>
+<details id="devPanel" open hidden><summary data-ru="Режим разработчика: самотесты" data-en="Developer mode: self-tests">Режим разработчика: самотесты</summary><div class="body">
+<p class="hint" data-ru="Тесты выполняются внутри mainCV на устройстве. unit — код протоколов; live — работающая программа (HTTP-маршруты, порт UART, передача); hardware — посылает байты в UART (перемычка TX↔RX). На платах нужен токен администратора (ниже)." data-en="Tests run inside mainCV on the device. unit — pure protocol code; live — the running program (HTTP routes, UART port, TX); hardware — sends bytes to UART (TX↔RX jumper). On boards the admin token below is required.">Тесты выполняются внутри mainCV на устройстве. unit — код протоколов; live — работающая программа (HTTP-маршруты, порт UART, передача); hardware — посылает байты в UART (перемычка TX↔RX). На платах нужен токен администратора (ниже).</p>
+<label><input type="checkbox" id="devHardware"> <span data-ru="Разрешить аппаратные тесты" data-en="Allow hardware tests">Разрешить аппаратные тесты</span></label>
+<div><button id="devRunAll" data-ru="Запустить все" data-en="Run all">Запустить все</button><button id="devRunSelected" data-ru="Запустить выбранные" data-en="Run selected">Запустить выбранные</button><button id="devReload" data-ru="Обновить список" data-en="Reload list">Обновить список</button></div>
 <div id="devStatus" role="status"></div>
 <table id="devTests"></table>
 </div></details>
-<details><summary id="adminTitle">System administration</summary><div class="body">
-<div class="row"><label>Admin token</label><input id="admToken" type="password"></div>
-<button onclick="adminGet('status')">System status</button>
-<button onclick="adminGet('processes')">Processes</button>
-<button onclick="adminGet('network')">Network</button>
-<button onclick="adminPost({op:'files',path:document.getElementById('admPath').value})">Files</button>
-<div class="row"><label>Path under file_root</label><input id="admPath" type="text" value="."></div>
-<button onclick="adminPost({op:'read_file',path:admPath.value})">Read file</button>
-<button onclick="adminPost({op:'write_file',path:admPath.value,content:admOut.value})">Write output to file</button>
+<details id="adminPanel"><summary id="adminTitle">System administration</summary><div class="body">
+<div class="row"><label data-ru="Токен администратора" data-en="Admin token">Токен администратора</label><input id="admToken" type="password"></div>
+<button onclick="adminGet('status')" data-ru="Состояние системы" data-en="System status">Состояние системы</button>
+<button onclick="adminGet('processes')" data-ru="Процессы" data-en="Processes">Процессы</button>
+<button onclick="adminGet('network')" data-ru="Сеть" data-en="Network">Сеть</button>
+<button onclick="adminPost({op:'files',path:document.getElementById('admPath').value})" data-ru="Файлы" data-en="Files">Файлы</button>
+<div class="row"><label data-ru="Путь внутри file_root" data-en="Path under file_root">Путь внутри file_root</label><input id="admPath" type="text" value="."></div>
+<button onclick="adminPost({op:'read_file',path:admPath.value})" data-ru="Прочитать файл" data-en="Read file">Прочитать файл</button>
+<button onclick="adminPost({op:'write_file',path:admPath.value,content:admOut.value})" data-ru="Записать вывод в файл" data-en="Write output to file">Записать вывод в файл</button>
 <div class="row"><label>PID</label><input id="admPid" type="number" min="2"></div>
-<button onclick="adminPost({op:'process',pid:Number(admPid.value),action:'stop'})">Stop</button>
-<button onclick="adminPost({op:'process',pid:Number(admPid.value),action:'kill'})">Kill</button>
-<button onclick="adminPost({op:'process',pid:Number(admPid.value),action:'pause'})">Pause</button>
-<button onclick="adminPost({op:'process',pid:Number(admPid.value),action:'resume'})">Resume</button>
-<div class="row"><label>Network request JSON</label><input id="admNet" type="text" value='{"op":"network","connection":"wlan0","mode":"dhcp"}'></div>
-<button onclick="adminNetwork()">Apply network configuration</button>
-<div class="row"><label>Terminal command</label><input id="admCmd" type="text"></div>
-<button onclick="adminPost({op:'terminal',command:document.getElementById('admCmd').value})">Execute</button>
+<button onclick="adminPost({op:'process',pid:Number(admPid.value),action:'stop'})" data-ru="Остановить" data-en="Stop">Остановить</button>
+<button onclick="adminPost({op:'process',pid:Number(admPid.value),action:'kill'})" data-ru="Завершить принудительно" data-en="Kill">Завершить принудительно</button>
+<button onclick="adminPost({op:'process',pid:Number(admPid.value),action:'pause'})" data-ru="Приостановить" data-en="Pause">Приостановить</button>
+<button onclick="adminPost({op:'process',pid:Number(admPid.value),action:'resume'})" data-ru="Возобновить" data-en="Resume">Возобновить</button>
+<div class="row"><label data-ru="Сетевой запрос (JSON)" data-en="Network request JSON">Сетевой запрос (JSON)</label><input id="admNet" type="text" value='{"op":"network","connection":"wlan0","mode":"dhcp"}'></div>
+<button onclick="adminNetwork()" data-ru="Применить сетевую конфигурацию" data-en="Apply network configuration">Применить сетевую конфигурацию</button>
+<div class="row"><label data-ru="Команда терминала" data-en="Terminal command">Команда терминала</label><input id="admCmd" type="text"></div>
+<button id="admRun" onclick="adminPost({op:'terminal',command:document.getElementById('admCmd').value})" data-ru="Выполнить" data-en="Execute">Выполнить</button>
+<span class="hint" id="admTerminalOff" hidden data-ru="Терминал выключен: включите system_admin.terminal_enabled в конфигурации." data-en="The terminal is disabled: enable system_admin.terminal_enabled in the configuration.">Терминал выключен: включите system_admin.terminal_enabled в конфигурации.</span>
 <textarea id="admOut" spellcheck="false"></textarea>
 </div></details>
 </div>
 <aside class="side">
-<div class="streams"><div><h4 id="sourceTitle">Source</h4><div class="selectFrame"><img id="src" alt="source is not ready"><canvas id="selection"></canvas></div></div>
-<div><h4 id="resultTitle">Detection result</h4><img id="v" alt="result is not ready"></div></div>
+<div id="previewOff">Web preview is disabled</div>
+<div class="streams" id="streams"><div id="srcCell" class="noVideo"><h4 id="sourceTitle">Source</h4><div class="selectFrame"><img id="src" alt=""><canvas id="selection"></canvas></div><div class="noVideoNote">No video</div></div>
+<div id="vCell" class="noVideo"><h4 id="resultTitle">Detection result</h4><img id="v" alt=""><div class="noVideoNote">No video</div></div></div>
 <div class="blobSampler" id="blobSampler"><span id="blobPatternLabel">Blob pattern index</span><input id="blobPattern" type="number" min="0" value="0">
 <button id="configureBlobButton" onclick="configureBlobFromSelection()">Configure blob from selected contour</button>
 <span class="hint" id="blobSelectionHint">Hold the pointer and trace the object contour</span></div>
@@ -446,10 +488,10 @@ function setupUartLog(prefix,direction){
   const raw=document.getElementById(prefix+'Raw');
   let paused=false,busy=false,timer=null,lastLog=null;
   function renderLog(log){
-    status.textContent=uartLogSummary(log,direction);
+    delete status.dataset.ru;delete status.dataset.en;status.textContent=uartLogSummary(log,direction);
     const atBottom=out.scrollHeight-out.scrollTop-out.clientHeight<30;
     out.textContent=log.entries.filter(e=>uartEntryVisible(e,raw.checked)).map(uartEntryText).join('\n')||
-      (direction==='TX'?'No transmitted packets / Нет переданных пакетов':'No received packets / Нет принятых пакетов');
+      (direction==='TX'?ui2('Нет переданных пакетов','No transmitted packets'):ui2('Нет принятых пакетов','No received packets'));
     if(atBottom)out.scrollTop=out.scrollHeight;
   }
   async function poll(){
@@ -457,7 +499,7 @@ function setupUartLog(prefix,direction){
     clearTimeout(timer);
     if(!panel.open||paused)return;
     busy=true;
-    if(!lastLog)status.textContent='Loading UART '+direction+' / Загрузка…';
+    if(!lastLog)setUiText(status,'Загрузка журнала UART '+direction+'…','Loading the UART '+direction+' log…');
     const controller=new AbortController();
     const timeout=setTimeout(()=>controller.abort(),5000);
     try{
@@ -468,7 +510,7 @@ function setupUartLog(prefix,direction){
       lastLog=log;
       if(!paused)renderLog(log);
     }catch(error){
-      status.textContent='UART '+direction+': '+(error.name==='AbortError'?'Request timed out / Сервер не ответил за 5 секунд':error.message);
+      const reason=error.name==='AbortError'?null:error.message;setUiText(status,'UART '+direction+': '+(reason||'сервер не ответил за 5 секунд'),'UART '+direction+': '+(reason||'request timed out after 5 seconds'));
     }finally{
       clearTimeout(timeout);
       busy=false;
@@ -478,7 +520,7 @@ function setupUartLog(prefix,direction){
   panel.addEventListener('toggle',poll);
   pause.addEventListener('click',()=>{
     paused=!paused;
-    pause.textContent=paused?'Resume / Продолжить':'Pause / Пауза';
+    setUiText(pause,paused?'Продолжить':'Пауза',paused?'Resume':'Pause');
     if(paused)clearTimeout(timer);else poll();
   });
   raw.addEventListener('change',()=>{if(lastLog)renderLog(lastLog);});
@@ -489,7 +531,7 @@ setupUartLog('uartTxLog','TX');
 </script>
 <script>
 const modes=['off','aruco_detection','object_detection','classification','blob_detection','line_detection','circle_detection'];
-let language='ru';
+let language='ru',languageChosen=false;
 const uiText={
   ru:{language:'Язык',source:'Исходное видео',result:'Результат детекции',blobPattern:'Номер цветового шаблона',configureBlob:'Настроить blob по выделенному контуру',selectHint:'Удерживая кнопку, обведите контур объекта',parameters:'Параметры',parametersHint:'(активный алгоритм и общие настройки)',showAll:'показать все разделы',raw:'редактировать JSON',detectorTab:'Параметры детектора',generalTab:'Общие параметры',uartTab:'Метаданные UART',apply:'Применить',save:'Сохранить',revert:'Откатить',linkedEditor:'Редактор связанного объекта',components:'Количество blobs в связанном объекте',selectVideo:'Выбрать на видео',remove:'Удалить',drawLink:'Провести связь на видео',manualLink:'Добавить связь вручную',base:'базовый',baseLink:'Базовая связь',admin:'Системное администрирование',configureBlobHint:'Пересчитывает цветовой диапазон, площадь и минимальные размеры шаблона с указанным номером по пикселям внутри обведённого контура. Положение на кадре не запоминает.',selectVideoHint:'То же, что «Настроить blob по выделенному контуру» для шаблона, назначенного этому компоненту, и дополнительно запоминает положение компонента на кадре для построения связей. Оба действия перезаписывают один и тот же цветовой шаблон: действует последнее.',train:'Обучение нейросети →'},
   en:{language:'Language',source:'Source video',result:'Detection result',blobPattern:'Blob pattern index',configureBlob:'Configure blob from selected contour',selectHint:'Hold the pointer and trace the object contour',parameters:'Parameters',parametersHint:'(active detector and general settings)',showAll:'show all sections',raw:'edit JSON',detectorTab:'Detector parameters',generalTab:'General parameters',uartTab:'UART metadata',apply:'Apply',save:'Save',revert:'Revert',linkedEditor:'Linked blob object editor',components:'Number of blobs in linked object',selectVideo:'Select on video',remove:'Remove',drawLink:'Draw link on video',manualLink:'Add link manually',base:'base',baseLink:'Base link',admin:'System administration',configureBlobHint:'Recomputes the color range, area and minimum size of the pattern with the given index from the pixels inside the traced contour. Does not remember the position on the frame.',selectVideoHint:'Same as "Configure blob from selected contour" for the pattern assigned to this component, and additionally remembers the component position on the frame for links. Both actions overwrite the same color pattern: the last one wins.',train:'Model training →'}
@@ -500,25 +542,49 @@ function applyLocalization(){
   const values={languageLabel:tr('language'),sourceTitle:tr('source'),resultTitle:tr('result'),blobPatternLabel:tr('blobPattern'),configureBlobButton:tr('configureBlob'),blobSelectionHint:tr('selectHint'),parametersTitle:tr('parameters'),parametersHint:tr('parametersHint'),showAllLabel:tr('showAll'),rawLabel:tr('raw'),detectorTab:tr('detectorTab'),generalTab:tr('generalTab'),uartTab:tr('uartTab'),applyButton:tr('apply'),saveButton:tr('save'),revertButton:tr('revert'),adminTitle:tr('admin'),trainLink:tr('train')};
   Object.entries(values).forEach(([id,value])=>{const element=document.getElementById(id);if(element)element.textContent=value;});
   document.getElementById('configureBlobButton').title=tr('configureBlobHint');
+  document.querySelectorAll('.noVideoNote').forEach(note=>note.textContent=t2('Нет видео: кадры не поступают','No video: no frames received'));
+  document.getElementById('previewOff').textContent=t2('Веб-просмотр выключен (web_preview.enabled в общих параметрах).','Web preview is disabled (web_preview.enabled in general parameters).');
   document.getElementById('language').value=language;
+  seesharpLanguage=language;document.documentElement.lang=language;localizeStatic();
   [...document.getElementById('modes').children].forEach(button=>button.textContent=(modeNames[language]||modeNames.en)[button.dataset.m]||button.dataset.m);
 }
 function setLanguage(value){
-  if(Object.keys(cfgObj).length)cfgObj=collect();language=value==='en'?'en':'ru';
+  if(Object.keys(cfgObj).length)cfgObj=collect();language=value==='en'?'en':'ru';languageChosen=true;
   cfgObj.general_params=cfgObj.general_params||{};cfgObj.general_params.ui_language=language;applyLocalization();render();
+}
+// Пока кадров нет (камера молчит или просмотр выключен), области видео не
+// показываются и не принимают указатель.
+let streamsOn=true;
+function setVideoState(id,ready){
+  document.getElementById(id+'Cell').classList.toggle('noVideo',!ready);
+  if(id!=='src')return;
+  document.getElementById('configureBlobButton').disabled=!ready;
+  if(ready)resizeSelectionOverlay();else{selectionStart=null;selectionPolygon=null;linkPreview=null;}
 }
 function startVideoStream(id,path){
   const image=document.getElementById(id);
-  image.onload=()=>{if(id==='src')resizeSelectionOverlay();};
-  image.onerror=()=>setTimeout(()=>{image.src=path+'?t='+Date.now();},1000);
+  image.onload=()=>setVideoState(id,image.naturalWidth>0);
+  image.onerror=()=>{setVideoState(id,false);setTimeout(()=>{if(streamsOn)image.src=path+'?t='+Date.now();},1000);};
   image.src=path+'?t='+Date.now();
 }
+function stopVideoStream(id){const image=document.getElementById(id);image.onload=null;image.onerror=null;image.removeAttribute('src');setVideoState(id,false);}
+function updateStreams(){
+  const enabled=(cfgObj.web_preview||{}).enabled!==false;
+  document.getElementById('streams').style.display=enabled?'':'none';
+  document.getElementById('previewOff').style.display=enabled?'none':'block';
+  if(!enabled)document.getElementById('blobSampler').style.display='none';
+  if(enabled===streamsOn)return;
+  streamsOn=enabled;
+  if(enabled){startVideoStream('src','/source.mjpg');startVideoStream('v','/preview.mjpg');}
+  else{stopVideoStream('src');stopVideoStream('v');}
+}
 window.addEventListener('resize',resizeSelectionOverlay);
-startVideoStream('src','/source.mjpg');
-startVideoStream('v','/preview.mjpg');
 const selectionCanvas=document.getElementById('selection'),selectionContext=selectionCanvas.getContext('2d');
 let selectionStart=null,selectionPolygon=null,linkedAction=null,linkPreview=null;
 const linkedPoints={};
+document.getElementById('configureBlobButton').disabled=true;
+startVideoStream('src','/source.mjpg');
+startVideoStream('v','/preview.mjpg');
 function resizeSelectionOverlay(){
   const image=document.getElementById('src'),rect=image.getBoundingClientRect();
   selectionCanvas.width=Math.max(1,Math.round(rect.width));selectionCanvas.height=Math.max(1,Math.round(rect.height));drawSelection();
@@ -590,9 +656,9 @@ function configureBlobFromSelection(){
 const md=document.getElementById('modes');
 let cur='', cfgObj={}, paramTab='detector';
 modes.forEach(m=>{const b=document.createElement('button');b.textContent=(modeNames[language]||modeNames.en)[m]||m;b.dataset.m=m;
-b.onclick=()=>{st.textContent=language==='ru'?'Запуск режима…':'Starting mode…';fetch('/mode/'+m).then(r=>r.text()).then(t=>{st.textContent=t;if(t.startsWith('mode='))load();}).catch(error=>{st.textContent=(language==='ru'?'Ошибка переключения режима: ':'Mode switch failed: ')+error.message;});};
+b.onclick=()=>{st.textContent=language==='ru'?'Запуск режима…':'Starting mode…';fetch('/mode/'+m).then(r=>r.text()).then(t=>{st.textContent=serverText(t);if(t.startsWith('mode='))load();}).catch(error=>{st.textContent=(language==='ru'?'Ошибка переключения режима: ':'Mode switch failed: ')+error.message;});};
 md.appendChild(b);});
-function mark(){[...md.children].forEach(b=>b.className=b.dataset.m===cur?'act':'');document.getElementById('blobSampler').style.display=cur==='blob_detection'?'flex':'none';}
+function mark(){[...md.children].forEach(b=>b.className=b.dataset.m===cur?'act':'');document.getElementById('blobSampler').style.display=cur==='blob_detection'?'flex':'none';updateStreams();}
 function setParamTab(tab){
   paramTab=tab;
   document.getElementById('detectorTab').className=tab==='detector'?'act':'';
@@ -658,7 +724,8 @@ Object.assign(ruLabels,{web_preview:'Веб-просмотр',jpeg_quality:'Ка
   min_luminance:'Минимальная яркость Y, 0–255',max_luminance:'Максимальная яркость Y, 0–255',min_chrominance_red:'Минимум Cr, 0–255',max_chrominance_red:'Максимум Cr, 0–255',min_chrominance_blue:'Минимум Cb, 0–255',max_chrominance_blue:'Максимум Cb, 0–255',
   resize_size:'Размер до центральной обрезки, пикс',center_crop:'Центральная обрезка вместо растяжения',swap_rb:'Поменять каналы R и B'});
 function fieldLabel(key){return language==='ru'?(ruLabels[key]||labels[key]||key.replaceAll('_',' ')):(labels[key]||key.replaceAll('_',' ').replace(/^./,c=>c.toUpperCase()));}
-function fieldHint(key){const hint=language==='ru'?ruHints[key]:hints[key];return hint||(language==='ru'?'Настройка «'+fieldLabel(key)+'».':'Configuration parameter: '+fieldLabel(key)+'.');}
+// Пустая строка, если подробного описания нет: тогда у подписи нет ни подсказки, ни курсора «?».
+function fieldHint(key){return (language==='ru'?ruHints[key]:hints[key])||'';}
 function t2(ru,en){return language==='ru'?ru:en;}
 function contextualFieldLabel(key,path){
   if(path[0]==='transports'&&path[1]==='uart_binary')return((language==='ru'?{enabled:'Включить метаданные UART',max_objects:'Максимум объектов в пакете'}:{enabled:'Enable UART metadata',max_objects:'Maximum objects per packet'})[key]||fieldLabel(key));
@@ -685,7 +752,10 @@ function pathInput(path){
 #include "web/param_meta_js.hpp"
 R"HTML(
 function fieldRow(key,val,path){
-  const r=el('div','row'), l=el('label'); l.textContent=contextualFieldLabel(key,path); l.title=fieldHint(key)+' JSON key: '+key; r.appendChild(l);
+  const r=el('div','row'), l=el('label'), text=el('span'), hint=fieldHint(key);
+  text.textContent=contextualFieldLabel(key,path); l.appendChild(text); r.appendChild(l);
+  // «?» и подсказка — только на самом тексте подписи и только когда есть описание
+  if(hint){text.className='help';text.title=hint+' JSON key: '+key;}
   const meta=fieldMeta(key,path,val);
   let i;
   if(meta.options&&(typeof val==='number'||typeof val==='string')){
@@ -705,7 +775,7 @@ function fieldRow(key,val,path){
       i.dataset.num=val.every(x=>typeof x==='number')?'1':'0';}
     else{i.type='text';i.value=val;i.dataset.t='s';}
   }
-  i.title=l.title; i.dataset.path=JSON.stringify(path); r.appendChild(i);
+  i.title=hint?text.title:'JSON key: '+key; i.dataset.path=JSON.stringify(path); r.appendChild(i);
   if(path.length===4&&path[0]==='blob_detection'&&path[1]==='one_color_patterns'&&['lower_range','upper_range'].includes(key)){
     i.type='hidden';l.hidden=true;
     if(key==='lower_range')addBlobColorPicker(r,path,val);else r.hidden=true;
@@ -867,28 +937,46 @@ function normalizeConfig(config){
   return config;
 }
 function load(){fetch('/config').then(r=>r.json()).then(j=>{
-  cfgObj=normalizeConfig(j);language=(j.general_params||{}).ui_language==='en'?'en':'ru';cur=(j.general_params||{}).processing_mode||cur;applyLocalization();mark();render();});}
+  cfgObj=normalizeConfig(j);
+  // Язык, выбранный на странице, не сбрасывается перезагрузкой конфигурации (смена режима,
+  // откат): он остаётся в форме и попадёт в файл при «Сохранить».
+  if(languageChosen&&cfgObj.general_params)cfgObj.general_params.ui_language=language;
+  else language=(j.general_params||{}).ui_language==='en'?'en':'ru';
+  cur=(j.general_params||{}).processing_mode||cur;applyLocalization();mark();render();});}
 function current(){
   if(!document.getElementById('raw').checked){const invalid=[...document.querySelectorAll('.blobColorEditor input')].find(i=>!i.checkValidity());if(invalid){invalid.reportValidity();return null;}}
   if(document.getElementById('raw').checked){
     try{return normalizeConfig(JSON.parse(document.getElementById('cfg').value));}
-    catch(e){st.textContent='невалидный json: '+e.message;return null;}
+    catch(e){st.textContent=t2('Некорректный JSON: ','Invalid JSON: ')+e.message;return null;}
   }
   return collect();
 }
 function send(ep){
   const o=current(); if(!o)return;
   fetch(ep,{method:'POST',headers:admHeaders(),body:JSON.stringify(o,null,2)})
-    .then(r=>r.text()).then(t=>{st.textContent=t;
-      if(ep==='/config')load(); else {cfgObj=o;cur=(o.general_params||{}).processing_mode||cur;mark();}});
+    .then(r=>r.text()).then(t=>{st.textContent=serverText(t);
+      adminInfo();if(ep==='/config')load(); else {cfgObj=o;cur=(o.general_params||{}).processing_mode||cur;mark();}});
 }
-function revert(){fetch('/revert').then(r=>r.text()).then(t=>{st.textContent=t;load();});}
+function revert(){fetch('/revert').then(r=>r.text()).then(t=>{st.textContent=serverText(t);adminInfo();load();});}
+// Сервер отвечает на /apply, /config, /mode и /revert текстом на русском; для
+// английского интерфейса постоянные части ответа переводятся здесь.
+const serverPhrases=[['применено, но НЕ сохранено: ','applied but NOT saved: '],[' (НЕ сохранено: ',' (NOT saved: '],[' (сохранено)',' (saved)'],
+  ['не применилось: ','not applied: '],['применено (до перезапуска)','applied (until restart)'],['сохранено в ','saved to '],[' (действует после перезапуска)',' (kept after restart)'],
+  ['невалидный json: ','invalid JSON: '],['восстановлен сохранённый конфиг','saved configuration restored'],['ошибка записи ','write error: '],['не могу открыть ','cannot open '],['ошибка: ','error: ']];
+function serverText(text){return language==='ru'?text:serverPhrases.reduce((result,[ru,en])=>result.split(ru).join(en),text);}
 function admHeaders(){return {'X-Admin-Token':document.getElementById('admToken').value};}
 function adminShow(t){try{admOut.value=JSON.stringify(JSON.parse(t),null,2);}catch(e){admOut.value=t;}}
 function adminGet(view){fetch('/admin/'+view,{headers:admHeaders()}).then(r=>r.text()).then(adminShow);}
 function adminPost(body){fetch('/admin',{method:'POST',headers:admHeaders(),body:JSON.stringify(body)})
   .then(r=>r.text()).then(adminShow);}
 function adminNetwork(){try{adminPost(JSON.parse(admNet.value));}catch(e){adminShow(e.message);}}
+// Администрирование есть только на модуле (MTV3/CM5): в хостовой сборке панель
+// скрыта, а при выключенном терминале его кнопка недоступна.
+function adminInfo(){fetch('/admin/info',{cache:'no-store'}).then(r=>r.json()).then(info=>{
+  document.getElementById('adminPanel').hidden=!info.available;
+  document.getElementById('admCmd').disabled=document.getElementById('admRun').disabled=!info.terminal_enabled;
+  document.getElementById('admTerminalOff').hidden=!!info.terminal_enabled;}).catch(()=>{});}
+adminInfo();
 load();
 </script></body></html>)HTML";
 
@@ -1079,6 +1167,31 @@ static void controlServer(int port)
         char mode[64] = {0};
         bool isApply = req.compare(0, 12, "POST /apply ") == 0;
         bool isSave = req.compare(0, 13, "POST /config ") == 0;
+
+        // Страница спрашивает, есть ли администрирование и включён ли терминал
+        if (req.compare(0, 16, "GET /admin/info ") == 0)
+        {
+#if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)
+            sendResp(c, "application/json", nlohmann::json{
+                {"available", true},
+                {"terminal_enabled", gSystemAdmin && gSystemAdmin->terminalEnabled()}}.dump());
+#else
+            sendResp(c, "application/json",
+                     R"({"available":false,"terminal_enabled":false})");
+#endif
+            platform::socketClose(c);
+            return;
+        }
+#if !defined(MTV3_BOARD) && !defined(RASPBERRY_CM5)
+        // В хостовой сборке администрирования нет: отвечаем ошибкой, а не страницей
+        if (req.compare(0, 11, "POST /admin") == 0 || req.compare(0, 11, "GET /admin/") == 0)
+        {
+            sendReply(c, 404, "application/json",
+                      R"({"error":"system administration is available only on the module (MTV3 / CM5), not in the host build"})");
+            platform::socketClose(c);
+            return;
+        }
+#endif
 
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)
         const bool isAdminPost = req.compare(0, 12, "POST /admin ") == 0;
@@ -1319,9 +1432,16 @@ static void controlServer(int port)
             ss << f.rdbuf();
             sendResp(c, "application/json", ss.str());
         }
-        else
+        else if (req.compare(0, 6, "GET / ") == 0 || req.compare(0, 6, "GET /?") == 0 ||
+                 req.compare(0, 16, "GET /index.html") == 0)
         {
             sendResp(c, "text/html; charset=utf-8", kPage);
+        }
+        else
+        {
+            // Неизвестный адрес или метод: раньше сюда попадала вся страница,
+            // и ошибка в запросе выглядела как «в ответ пришёл HTML».
+            sendReply(c, 404, "application/json", R"({"error":"unknown request"})");
         }
         platform::socketClose(c);
         }).detach();

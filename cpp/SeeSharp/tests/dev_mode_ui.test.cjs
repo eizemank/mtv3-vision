@@ -33,7 +33,12 @@ assert.equal(devModeEnabled('?dev=1','0'),true);
 assert.equal(devModeEnabled('?a=2&dev=0','1'),false);
 
 assert.equal(devRunSummary({results:[],passed:5,failed:1,skipped:2}),'PASS 5 · FAIL 1 · SKIP 2');
-assert.match(devRunSummary({error:'x'}),/Invalid response/);
+// Один язык за раз: русский по умолчанию, английский после переключения
+assert.equal(devRunSummary({error:'x'}),'Некорректный ответ');
+assert.equal(context.ui2('да','yes'),'да');
+vm.runInContext("seesharpLanguage='en'",context);
+assert.equal(devRunSummary({error:'x'}),'Invalid response');
+assert.equal(context.ui2('да','yes'),'yes');
 assert.equal(devResultClass('PASS'),'pass');
 assert.equal(devResultClass('FAIL'),'fail');
 assert.equal(devResultClass('SKIP'),'skip');
