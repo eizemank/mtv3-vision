@@ -4,6 +4,8 @@
 Запуск в окружении toolkit (conda rknn, python 3.6, AVX обязателен):
     python onnx2rknn.py ../models/simple_classifier.onnx dataset.txt
     python onnx2rknn.py ../models/simple_classifier.onnx    # без квантования
+    python onnx2rknn.py model.onnx dataset.txt --output model.rknn --size 128
+(--output/--size передаёт train_dataset.py для классификаторов режима обучения)
 
 dataset.txt — по одному пути к jpg/png на строку (50-200 реальных кадров с
 камеры). Кадры из nv12-дампов демона:
@@ -21,12 +23,20 @@ from rknn.api import RKNN
 
 
 def main():
-    if len(sys.argv) < 2:
+    arguments = sys.argv[1:]
+    options = {}
+    for name in ("--output", "--size"):
+        if name in arguments:
+            position = arguments.index(name)
+            options[name] = arguments[position + 1]
+            del arguments[position:position + 2]
+    if not arguments:
         print(__doc__)
         sys.exit(1)
-    onnx = sys.argv[1]
-    dataset = sys.argv[2] if len(sys.argv) > 2 else None
-    out = onnx.rsplit(".", 1)[0] + ".rknn"
+    onnx = arguments[0]
+    dataset = arguments[1] if len(arguments) > 1 else None
+    out = options.get("--output") or onnx.rsplit(".", 1)[0] + ".rknn"
+    size = int(options.get("--size", 64))
 
     rknn = RKNN(verbose=False)
     rknn.config(
@@ -55,7 +65,7 @@ def main():
     # быстрый smoke-тест на симуляторе
     import numpy as np
     if rknn.init_runtime() == 0:
-        fake = np.random.randint(0, 255, (64, 64, 3), dtype=np.uint8)
+        fake = np.random.randint(0, 255, (size, size, 3), dtype=np.uint8)
         outs = rknn.inference(inputs=[fake])
         print("sim ok, out shape:", [o.shape for o in outs])
     rknn.release()

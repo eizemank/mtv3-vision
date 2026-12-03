@@ -103,11 +103,15 @@ The training page `/train` (`web/training.html`, embedded into the binary;
 served by `src/training/training_service.cpp`) records the input stream,
 stores annotations and dataset versions (`dataset_store.cpp`), runs
 `common/nn/train_dataset.py` locally or talks to `common/nn/train_server.py`
-(`http_client.cpp`) and deploys the trained YOLO model. See
+(`http_client.cpp`) and deploys the trained model: YOLO-family detectors and
+segmentation into `object_detection`, classifiers (torchvision backbones or
+the simple CNN) into `classification`. The model catalog is `kModels` in
+`training_service.cpp`; the trainer dispatches on the version task. See
 `docs/TRAINING_UI_GUIDE_RU.md`. The training sources are POSIX-only.
 
 `ClassifierProcessor` supports `region_mode` = `whole | roi | blob`;
-`include/processing/region_crop.hpp` is its crop function.
+`include/processing/region_crop.hpp` is its crop function; classification
+dataset versions cut their samples the same way (`DatasetStore::createVersion`).
 
 ## Dependencies
 - C++17, CMake >= 3.10

@@ -39,7 +39,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 TRAINER = Path(__file__).resolve().parent / "train_dataset.py"
-MODEL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}\.pt$")
+# Ultralytics weights (yolo11n.pt) or a classifier name (mobilenet_v3_small)
+MODEL_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
 JOB_ID = re.compile(r"^[a-f0-9]{12}$")
 TERMINAL = ("done", "failed", "canceled")
 MAX_UPLOAD = 8 * 1024 ** 3
@@ -252,14 +253,14 @@ def make_handler(jobs, args):
             try:
                 params = {"epochs": max(1, min(int(option("epochs", "50")), 1000)),
                           "batch": max(1, min(int(option("batch", "16")), 128)),
-                          "model": option("model", "yolo11n.pt"),
+                          "model": option("model", ""),
                           "rknn": option("rknn", "0") == "1"}
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 self.reply(400, {"error": "invalid job parameters"})
                 return
-            if not MODEL_NAME.match(params["model"]):
-                self.reply(400, {"error": "invalid base model name"})
+            if params["model"] and not MODEL_NAME.match(params["model"]):
+                self.reply(400, {"error": "invalid model name"})
                 return
             if params["rknn"] and not args.rknn_python:
                 self.reply(400, {"error": "this device needs an RKNN model: start "

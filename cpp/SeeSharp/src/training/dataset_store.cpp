@@ -9,6 +9,8 @@
 #include <random>
 #include <sstream>
 
+#include <opencv2/imgcodecs.hpp>
+
 namespace fs = std::filesystem;
 using nlohmann::json;
 
@@ -640,13 +642,17 @@ json DatasetStore::createVersion(const std::string& project, const json& options
         throw ApiError(400, "в проекте нет классов");
 
     const std::string task = options.value("task", "detect");
-    if (task != "detect" && task != "segment")
-        throw ApiError(400, "task: detect или segment");
-    const bool includeNull = options.value("include_null", true);
+    if (task != "detect" && task != "segment" && task != "classify")
+        throw ApiError(400, "task: detect, segment или classify");
+    const bool classify = task == "classify";
+    // классификатору кадры без объектов не нужны: примеры — вырезки по рамкам
+    const bool includeNull = !classify && options.value("include_null", true);
     const int validPercent = std::clamp(options.value("valid", 20), 1, 50);
     const int testPercent = std::clamp(options.value("test", 0), 0, 40);
-    int imageSize = std::clamp(options.value("image_size", 640), 160, 1280);
+    int imageSize = classify ? std::clamp(options.value("image_size", 128), 32, 512)
+                             : std::clamp(options.value("image_size", 640), 160, 1280);
     imageSize = (imageSize + 16) / 32 * 32;
+    const double cropPadding = std::clamp(options.value("crop_padding", 0.1), 0.0, 0.5);
 
     struct Sample
     {
@@ -666,6 +672,16 @@ json DatasetStore::createVersion(const std::string& project, const json& options
         json boxes = readBoxes(directory / "labels" / label);
         if (boxes.empty() && !includeNull)
             continue;
+        if (classify)
+        {
+            // фигуры с классом вне списка в примеры не попадают
+            json usable = json::array();
+            for (auto& box : boxes)
+                if (box[0].get<int>() >= 0 &&
+                    box[0].get<int>() < static_cast<int>(classCounts.size()))
+                    usable.push_back(std::move(box));
+            boxes = std::move(usable);
+        }
         if (boxes.empty())
             ++nullImages;
         for (const auto& box : boxes)
@@ -684,6 +700,10 @@ json DatasetStore::createVersion(const std::string& project, const json& options
     if (task == "segment" && contours == 0)
         throw ApiError(400, "для сегментации обведите объекты мультилинией: "
                             "в разметке нет ни одного контура");
+    if (classify && std::count_if(classCounts.begin(), classCounts.end(),
+                                  [](size_t count) { return count > 0; }) < 2)
+        throw ApiError(400, "для классификации нужны примеры минимум двух классов: "
+                            "отметьте объекты рамками (или кнопкой «Весь кадр»)");
 
     std::mt19937 generator(static_cast<uint32_t>(options.value("seed", 42)));
     std::shuffle(samples.begin(), samples.end(), generator);
@@ -709,7 +729,66 @@ json DatasetStore::createVersion(const std::string& project, const json& options
         fs::create_directories(target / "images" / split);
         fs::create_directories(target / "labels" / split);
     }
-    for (size_t i = 0; i < total; ++i)
+    // Классификация: пример — вырезка рамки (с отступом) в images/<split>/<NNN>/,
+    // где NNN — индекс класса; так же вырезает область ClassifierProcessor.
+    size_t cropCounts[3] = {0, 0, 0};
+    std::vector<size_t> trainPerClass(classes.size(), 0);
+    size_t wholeFrames = 0;
+    double boxSum[4] = {0, 0, 0, 0};     // средняя рамка: x, y, w, h в долях кадра
+    double centerSquares[2] = {0, 0};    // разброс центров рамок
+    for (size_t i = 0; classify && i < total; ++i)
+    {
+        const int splitIndex = i < trainCount ? 0 : i < trainCount + validCount ? 1 : 2;
+        const char* split = splitIndex == 0 ? "train" : splitIndex == 1 ? "val" : "test";
+        const cv::Mat image =
+            cv::imread((directory / "images" / samples[i].name).string(), cv::IMREAD_COLOR);
+        if (image.empty())
+            continue;
+        const std::string stem = fs::path(samples[i].name).stem().string();
+        int index = 0;
+        for (const auto& box : samples[i].boxes)
+        {
+            const int classId = box[0].get<int>();
+            const double w = box[3].get<double>(), h = box[4].get<double>();
+            const double x = box[1].get<double>() - w / 2, y = box[2].get<double>() - h / 2;
+            const int left = std::clamp<int>(std::lround((x - w * cropPadding) * image.cols),
+                                             0, image.cols - 1);
+            const int top = std::clamp<int>(std::lround((y - h * cropPadding) * image.rows),
+                                            0, image.rows - 1);
+            const int right = std::clamp<int>(
+                std::lround((x + w + w * cropPadding) * image.cols), left + 1, image.cols);
+            const int bottom = std::clamp<int>(
+                std::lround((y + h + h * cropPadding) * image.rows), top + 1, image.rows);
+            if (right - left < 4 || bottom - top < 4)
+                continue;
+            char classDirectory[8];
+            std::snprintf(classDirectory, sizeof(classDirectory), "%03d", classId);
+            const fs::path folder = target / "images" / split / classDirectory;
+            fs::create_directories(folder);
+            const fs::path file = folder / (stem + "_" + std::to_string(index++) + ".jpg");
+            if (!cv::imwrite(file.string(), image(cv::Rect(left, top, right - left, bottom - top)),
+                             {cv::IMWRITE_JPEG_QUALITY, 92}))
+                throw ApiError(500, "ошибка записи примера " + file.string());
+            ++cropCounts[splitIndex];
+            if (splitIndex == 0)
+                ++trainPerClass[classId];
+            if (w >= 0.98 && h >= 0.98)
+                ++wholeFrames;
+            boxSum[0] += x; boxSum[1] += y; boxSum[2] += w; boxSum[3] += h;
+            centerSquares[0] += (x + w / 2) * (x + w / 2);
+            centerSquares[1] += (y + h / 2) * (y + h / 2);
+        }
+    }
+    const size_t cropTotal = cropCounts[0] + cropCounts[1] + cropCounts[2];
+    if (classify && std::count_if(trainPerClass.begin(), trainPerClass.end(),
+                                  [](size_t count) { return count > 0; }) < 2)
+    {
+        std::error_code ignored;
+        fs::remove_all(target, ignored);
+        throw ApiError(400, "в обучающую часть попали примеры меньше чем двух классов: "
+                            "добавьте размеченных кадров или уменьшите долю Valid/Test");
+    }
+    for (size_t i = 0; !classify && i < total; ++i)
     {
         const char* split = i < trainCount ? "train"
                           : i < trainCount + validCount ? "val" : "test";
@@ -759,6 +838,24 @@ json DatasetStore::createVersion(const std::string& project, const json& options
             {"brightness", std::clamp(augment.value("brightness", 0.4), 0.0, 0.9)},
             {"saturation", std::clamp(augment.value("saturation", 0.7), 0.0, 0.9)},
             {"mosaic", augment.value("mosaic", true)}}}};
+    if (classify)
+    {
+        const double count = static_cast<double>(std::max<size_t>(1, cropTotal));
+        description["split"] = {{"train", cropCounts[0]}, {"valid", cropCounts[1]},
+                                {"test", cropCounts[2]}};
+        description["samples"] = cropTotal;
+        description["crop_padding"] = cropPadding;
+        // подсказка для развёртывания: что классифицировать на живом видео
+        const double meanW = boxSum[2] / count, meanH = boxSum[3] / count;
+        const double meanX = boxSum[0] / count + meanW / 2, meanY = boxSum[1] / count + meanH / 2;
+        const double spreadX = std::sqrt(std::max(0.0, centerSquares[0] / count - meanX * meanX));
+        const double spreadY = std::sqrt(std::max(0.0, centerSquares[1] / count - meanY * meanY));
+        description["region"] = {
+            {"whole", wholeFrames == cropTotal},
+            // рамки стоят в одном месте кадра: средняя рамка годится как ROI
+            {"fixed", spreadX <= meanW * 0.35 && spreadY <= meanH * 0.35},
+            {"roi", {boxSum[0] / count, boxSum[1] / count, meanW, meanH}}};
+    }
     writeJson(target / "version.json", description);
     return description;
 }

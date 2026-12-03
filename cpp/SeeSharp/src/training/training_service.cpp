@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -162,15 +163,73 @@ std::string trimSlash(std::string url)
     return url;
 }
 
+/// Каталог моделей, которые умеет обучать train_dataset.py. Детекторы и
+/// сегментация — веса Ultralytics с одинаковым форматом выхода (его разбирает
+/// YoloProcessor); классификаторы — простая CNN и сети torchvision.
+/// npu — сеть из операций, которые конвертирует RKNN Toolkit 1.x (MTV3).
+struct ModelEntry
+{
+    const char* id;
+    const char* title;
+    const char* family;
+    bool detect, segment, classify, npu;
+};
+const ModelEntry kModels[] = {
+    {"yolo11n.pt", "YOLO11 n — самая быстрая", "YOLO11", true, true, false, true},
+    {"yolo11s.pt", "YOLO11 s", "YOLO11", true, true, false, true},
+    {"yolo11m.pt", "YOLO11 m — точнее, медленнее", "YOLO11", true, true, false, true},
+    {"yolov8n.pt", "YOLOv8 n", "YOLOv8", true, true, false, true},
+    {"yolov8s.pt", "YOLOv8 s", "YOLOv8", true, true, false, true},
+    {"yolov8m.pt", "YOLOv8 m", "YOLOv8", true, true, false, true},
+    {"yolov5nu.pt", "YOLOv5u n", "YOLOv5u", true, false, false, true},
+    {"yolov5su.pt", "YOLOv5u s", "YOLOv5u", true, false, false, true},
+    {"yolov9t.pt", "YOLOv9 t", "YOLOv9", true, false, false, true},
+    {"yolov9s.pt", "YOLOv9 s", "YOLOv9", true, false, false, true},
+    {"yolo12n.pt", "YOLO12 n (attention)", "YOLO12", true, false, false, false},
+    {"yolo12s.pt", "YOLO12 s (attention)", "YOLO12", true, false, false, false},
+    {"mobilenet_v3_small", "MobileNetV3 Small — быстрая", "MobileNet", false, false, true, false},
+    {"mobilenet_v2", "MobileNetV2", "MobileNet", false, false, true, true},
+    {"resnet18", "ResNet-18 — точнее, медленнее", "ResNet", false, false, true, true},
+    {"efficientnet_b0", "EfficientNet-B0", "EfficientNet", false, false, true, false},
+    {"squeezenet1_1", "SqueezeNet 1.1", "SqueezeNet", false, false, true, true},
+    {"shufflenet_v2_x1_0", "ShuffleNetV2 1.0", "ShuffleNet", false, false, true, false},
+    {"simple_cnn", "Простая CNN (30 тыс. параметров, без предобучения)", "CNN", false, false,
+     true, true},
+};
+
+const ModelEntry* findModel(const std::string& id)
+{
+    for (const ModelEntry& entry : kModels)
+        if (id == entry.id)
+            return &entry;
+    return nullptr;
+}
+
+json modelCatalog()
+{
+    json list = json::array();
+    for (const ModelEntry& entry : kModels)
+    {
+        json tasks = json::array();
+        if (entry.detect) tasks.push_back("detect");
+        if (entry.segment) tasks.push_back("segment");
+        if (entry.classify) tasks.push_back("classify");
+        list.push_back({{"id", entry.id}, {"title", entry.title}, {"family", entry.family},
+                        {"tasks", tasks}, {"npu", entry.npu}});
+    }
+    return list;
+}
+
 /// Пробный прогон модели до правки конфига: модель, которая загружается, но
 /// падает на первом кадре, уронила бы конвейер уже с сохранённым конфигом.
 std::string validateOnnx(const fs::path& model, int imageSize, int classCount,
-                         bool segmentation)
+                         const std::string& task)
 {
 #ifdef MTV3_BOARD
-    (void)model; (void)imageSize; (void)classCount; (void)segmentation;
+    (void)model; (void)imageSize; (void)classCount; (void)task;
     return {};                           // на модуле работает RKNN, не cv::dnn
 #else
+    const bool segmentation = task == "segment";
     try
     {
         cv::dnn::Net net = cv::dnn::readNetFromONNX(model.string());
@@ -179,6 +238,15 @@ std::string validateOnnx(const fs::path& model, int imageSize, int classCount,
                                             cv::Scalar(), true, false));
         std::vector<cv::Mat> outputs;
         net.forward(outputs, net.getUnconnectedOutLayersNames());
+        if (task == "classify")
+        {
+            if (outputs.size() != 1)
+                return "у классификатора должен быть один выход";
+            if (static_cast<int>(outputs[0].total()) != classCount)
+                return "модель выдаёт классов: " + std::to_string(outputs[0].total()) +
+                       ", а в датасете: " + std::to_string(classCount);
+            return {};
+        }
         cv::Mat output;
         int maskCount = 0;               // YOLO-seg: второй выход [1, K, h, w]
         for (const cv::Mat& tensor : outputs)
@@ -490,15 +558,38 @@ json TrainingService::startJob(const std::string& project, const json& body,
     if (target == "local" && board_ == "mtv3")
         throw ApiError(400, "на модуле MTV3 нет python: обучайте на внешнем сервере");
 
-    const std::string baseModel = body.value("base_model",
-                                             defaults.value("base_model", "yolo11n.pt"));
-    const bool modelNameValid = baseModel.size() > 3 && baseModel.size() <= 64 &&
-        baseModel.compare(baseModel.size() - 3, 3, ".pt") == 0 &&
-        std::all_of(baseModel.begin(), baseModel.end(), [](unsigned char symbol) {
-            return std::isalnum(symbol) || symbol == '-' || symbol == '_' || symbol == '.';
-        });
-    if (!modelNameValid)
-        throw ApiError(400, "базовая модель: имя файла .pt, например yolo11n.pt");
+    const bool classify = task == "classify";
+    const std::string fallbackModel =
+        classify ? (board_ == "mtv3" ? "simple_cnn" : "mobilenet_v3_small")
+                 : defaults.value("base_model", "yolo11n.pt");
+    std::string baseModel = body.value("base_model", fallbackModel);
+    if (baseModel.empty())
+        baseModel = fallbackModel;
+    const ModelEntry* entry = findModel(baseModel);
+    if (classify)
+    {
+        if (!entry || !entry->classify)
+            throw ApiError(400, "для классификации выберите модель-классификатор, "
+                                "например mobilenet_v3_small или simple_cnn");
+    }
+    else
+    {
+        // вне каталога допускаются свои веса Ultralytics (*.pt) того же формата
+        const bool modelNameValid = baseModel.size() > 3 && baseModel.size() <= 64 &&
+            baseModel.compare(baseModel.size() - 3, 3, ".pt") == 0 &&
+            std::all_of(baseModel.begin(), baseModel.end(), [](unsigned char symbol) {
+                return std::isalnum(symbol) || symbol == '-' || symbol == '_' || symbol == '.';
+            });
+        if (!modelNameValid)
+            throw ApiError(400, "базовая модель: имя файла .pt, например yolo11n.pt");
+        if (entry && task == "segment" && !entry->segment)
+            throw ApiError(400, std::string("у семейства ") + entry->family +
+                                    " нет варианта сегментации: выберите YOLO11 или YOLOv8");
+    }
+    if (board_ == "mtv3" && entry && !entry->npu)
+        throw ApiError(400, std::string("модель ") + entry->id + " содержит операции, которые "
+                                "RKNN Toolkit 1.x для NPU RV1126 не конвертирует: "
+                                "выберите другую модель");
 
     std::string serverUrl;
     if (target == "remote")
@@ -534,6 +625,9 @@ json TrainingService::startJob(const std::string& project, const json& body,
         {"base_model", baseModel},
         {"image_size", versionInfo.value("image_size", 640)},
         {"classes", versionInfo.value("classes", json::array())},
+        // классификация: как вырезались примеры (нужно при развёртывании)
+        {"crop_padding", versionInfo.value("crop_padding", 0.0)},
+        {"region", versionInfo.value("region", json::object())},
         {"server_url", serverUrl},
         {"remote_id", ""},
         {"created", unixTime()}};
@@ -841,7 +935,8 @@ json TrainingService::deployJob(const std::string& project, const std::string& j
         throw ApiError(409, "обучение не завершено");
     const bool hasOnnx = fs::exists(directory / "model.onnx");
     const bool hasRknn = fs::exists(directory / "model.rknn");
-    const bool segmentation = info.value("task", "detect") == "segment";
+    const std::string task = info.value("task", "detect");
+    const bool segmentation = task == "segment";
     if (board_ == "mtv3" && !hasRknn)
         throw ApiError(409, "для MTV3 нужна модель RKNN: запустите сервер обучения "
                             "с параметром --rknn-python");
@@ -853,7 +948,7 @@ json TrainingService::deployJob(const std::string& project, const std::string& j
     if (hasOnnx)
     {
         const std::string problem =
-            validateOnnx(directory / "model.onnx", imageSize, classCount, segmentation);
+            validateOnnx(directory / "model.onnx", imageSize, classCount, task);
         if (!problem.empty())
             throw ApiError(409, "модель не развёрнута: " + problem);
     }
@@ -873,7 +968,56 @@ json TrainingService::deployJob(const std::string& project, const std::string& j
     if (hasRknn)
         install("model.rknn", base + ".rknn");
 
+    json applied = {{"mode", "object_detection"}};
     const std::string error = editConfig_([&](json& config) {
+        if (task == "classify")
+        {
+            // контракт train_dataset.py: RGB, x/255, область растянута до входа сети
+            json& classifier = config["classification"];
+            if (hasOnnx)
+                classifier["model_onnx"] = base + ".onnx";
+            if (hasRknn)
+                classifier["model_rknn"] = base + ".rknn";
+            classifier["class_names"] = info.value("classes", json::array());
+            classifier["class_names_file"] = "";
+            classifier["input_size"] = imageSize;
+            classifier["resize_size"] = imageSize;
+            classifier["center_crop"] = false;
+            classifier["swap_rb"] = true;
+            classifier["mean"] = {0.0, 0.0, 0.0};
+            classifier["std"] = {1.0, 1.0, 1.0};
+            const double padding = std::clamp(info.value("crop_padding", 0.0), 0.0, 1.0);
+            classifier["crop_padding"] = padding;
+            // Что классифицировать на видео: весь кадр, если так размечен датасет;
+            // рамки blob-детектора, если они уже настроены; средняя рамка разметки
+            // как ROI, если объекты размечены в одном месте кадра. Иначе область
+            // остаётся прежней, а интерфейс просит задать её вручную.
+            const json region = info.value("region", json::object());
+            const json mean = region.value("roi", json::array());
+            if (region.value("whole", true) || mean.size() != 4)
+                classifier["region_mode"] = "whole";
+            else if (classifier.value("region_mode", "whole") == "blob")
+                ;                        // рамки даёт blob-детектор
+            else if (!region.value("fixed", false))
+                applied["region_unknown"] = true;
+            else
+            {
+                const double w = mean[2].get<double>(), h = mean[3].get<double>();
+                const double left = std::clamp(mean[0].get<double>() - w * padding, 0.0, 0.98);
+                const double top = std::clamp(mean[1].get<double>() - h * padding, 0.0, 0.98);
+                const double grid = 10000.0;
+                classifier["region_mode"] = "roi";
+                classifier["roi"] = {
+                    std::round(left * grid) / grid, std::round(top * grid) / grid,
+                    std::round(std::clamp(w * (1 + 2 * padding), 0.02, 1.0 - left) * grid) / grid,
+                    std::round(std::clamp(h * (1 + 2 * padding), 0.02, 1.0 - top) * grid) / grid};
+                applied["roi"] = classifier["roi"];
+            }
+            applied["mode"] = "classification";
+            applied["region_mode"] = classifier.value("region_mode", "whole");
+            config["general_params"]["processing_mode"] = "classification";
+            return;
+        }
         json& detector = config["object_detection"];
         if (hasOnnx)
             detector["model_onnx"] = base + ".onnx";
@@ -892,7 +1036,9 @@ json TrainingService::deployJob(const std::string& project, const std::string& j
     });
     if (!error.empty())
         throw ApiError(500, "модель не применилась: " + error);
-    return {{"status", "ok"}, {"model", base + (hasOnnx ? ".onnx" : ".rknn")}};
+    applied["status"] = "ok";
+    applied["model"] = base + (hasOnnx ? ".onnx" : ".rknn");
+    return applied;
 }
 
 // ---------------------------------------------------------------- HTTP API
@@ -901,11 +1047,16 @@ json TrainingService::info() const
 {
     const json config = DatasetStore::readJson(configPath_);
     const json training = config.value("training", json::object());
-    const json detector = config.value("object_detection", json::object());
+    const std::string mode = config.value("general_params", json::object())
+                                 .value("processing_mode", "");
+    // активная модель — та, что работает в текущем режиме
+    const json detector = config.value(
+        mode == "classification" ? "classification" : "object_detection", json::object());
     std::error_code error;
     const auto space = fs::space(store_.root(), error);
     return {
         {"board", board_},
+        {"models", modelCatalog()},
         {"local_training", board_ != "mtv3"},
         {"datasets_root", store_.root().string()},
         {"free_mb", error ? 0 : static_cast<long long>(space.available / (1024 * 1024))},
@@ -919,6 +1070,7 @@ json TrainingService::info() const
             {"epochs", training.value("epochs", 50)},
             {"image_size", training.value("image_size", 640)},
             {"base_model", training.value("base_model", "yolo11n.pt")},
+            {"classifier", board_ == "mtv3" ? "simple_cnn" : "mobilenet_v3_small"},
             {"server_url", training.value("server_url", "")}}}};
 }
 
