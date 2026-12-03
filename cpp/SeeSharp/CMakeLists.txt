@@ -134,6 +134,14 @@ if(RASPBERRY_CM5 OR HOST_WEB_UI)
             ${CMAKE_BINARY_DIR}/config.json
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
         COMMENT "Downloading YOLO11n ONNX for OpenCV DNN")
+    # Стандартный классификатор (SqueezeNet 1.1, ImageNet) для режима classification
+    add_custom_target(download_classifier
+        COMMAND sh
+            ${CMAKE_SOURCE_DIR}/../../board/host/download_classifier.sh
+            ${CMAKE_BINARY_DIR}
+            ${CMAKE_BINARY_DIR}/config.json
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+        COMMENT "Downloading the stock ImageNet classifier for OpenCV DNN")
 endif()
 
 if(HOST_WEB_UI)

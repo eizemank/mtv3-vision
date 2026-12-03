@@ -90,6 +90,8 @@ if [ ! -s "$BUILD/yolo11n.onnx" ] || [ ! -s "$BUILD/coco.names" ]; then
     echo "Run this launcher once with --download-yolo before selecting YOLO." >&2
 fi
 
+sh "$ROOT/board/host/ensure_classifier.sh" "$BUILD"
+
 python3 - "$BUILD/config.json" "$UART" "$WS_PORT" "$WEB_PREVIEW" <<'PY'
 import json
 import sys

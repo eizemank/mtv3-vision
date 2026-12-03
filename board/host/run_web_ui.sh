@@ -66,6 +66,7 @@ if [ "$DOWNLOAD_YOLO" = true ]; then
     done
     cmake --build "$BUILD" --target download_yolo11n
 fi
+sh "$ROOT/board/host/ensure_classifier.sh" "$BUILD"
 
 python3 - "$BUILD/config.json" <<'PY'
 import json

@@ -38,7 +38,8 @@ ClassifierProcessor::ClassifierProcessor(const ClassifierParams& params,
         throw std::runtime_error("ClassifierProcessor: resize_size must be >= input_size");
     if (!std::filesystem::is_regular_file(params_.modelOnnx))
         throw std::runtime_error("ClassifierProcessor: model " + params_.modelOnnx +
-            " not found: train and deploy a classifier in the training mode (/train) "
+            " not found: train and deploy a classifier in the training mode (/train), "
+            "install the stock one (cmake --build . --target download_classifier) "
             "or set classification.model_onnx");
     net_ = cv::dnn::readNetFromONNX(params_.modelOnnx);
     if (net_.empty())

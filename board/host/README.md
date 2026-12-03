@@ -36,6 +36,7 @@ Options:
 
 | Option / variable | Effect |
 |---|---|
+| (automatic) | when the file named by `classification.model_onnx` is missing, the launcher installs the stock classifier (SqueezeNet 1.1, ImageNet, ~5 MB) into `models/` so the `classification` mode works out of the box; `cmake --build <build> --target download_classifier` does the same by hand |
 | `--download-yolo` | fetch `yolo11n.onnx` + `coco.names` into the build directory and switch the config to `object_detection` |
 | `--build-only` | configure and build without starting `mainCV` (CI, tests) |
 | `--debug` | `CMAKE_BUILD_TYPE=Debug` (also `SEESHARP_BUILD_TYPE=...`) |
