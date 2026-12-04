@@ -28,6 +28,55 @@ mtv3-cmake() {
 }
 mtv3-daemon() { make -C "$MTV3_REPO/board/mtv3-rv1126" "$@"; }
 
+# Два файла, которых нет ни в SDK, ни в репозитории: opencv_contrib для патча
+# opencv3/aruco из mtv3-bsp и заголовок nlohmann_json для SeeSharp. Скачиваются один раз.
+mtv3-fetch-deps() {
+    local contrib="$RV1126_SDK/buildroot/dl/opencv_contrib-3.3.0.tar.gz"
+    local json="$MTV3_REPO/cpp/SeeSharp/third_party/nlohmann/json.hpp"
+    if [ ! -s "$contrib" ]; then
+        curl -fL --retry 3 -o "$contrib.part" \
+            https://github.com/opencv/opencv_contrib/archive/3.3.0.tar.gz &&
+            mv "$contrib.part" "$contrib" || return 1
+    fi
+    if [ ! -s "$json" ]; then
+        mkdir -p "$(dirname "$json")" &&
+            curl -fL --retry 3 -o "$json.part" \
+                https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp &&
+            mv "$json.part" "$json" || return 1
+    fi
+}
+
+# Полный цикл: изменения платы -> U-Boot -> ядро -> rootfs -> SeeSharp и демон ->
+# rootfs с приложением -> rockdev/update.img. Повторный запуск продолжает с того же
+# места: build.sh и buildroot пересобирают только изменившееся.
+mtv3-build-all() {
+    if [ ! -x "$RV1126_SDK/build.sh" ]; then
+        echo "mtv3-build-all: no SDK in $RV1126_SDK; on the host run" >&2
+        echo "  sh board/mtv3-rv1126/docker/init-sdk.sh" >&2
+        return 1
+    fi
+    if [ ! -e "$RV1126_SDK/device/rockchip/rv1126_rv1109/mtv3-rv1126.mk" ]; then
+        mtv3-bsp apply || return 1
+    fi
+    mtv3-fetch-deps && sdk mtv3-rv1126.mk && sdk uboot && sdk kernel && sdk rootfs &&
+        mtv3-cmake && mtv3-daemon && sdk rootfs && sdk firmware && sdk updateimg
+}
+
+# Конвертация ONNX -> RKNN (RKNN Toolkit 1.6.1 есть только в образе с тегом rknn).
+#   mtv3-rknn-yolo model.onnx dataset.txt [--size 640] [--output model.rknn]
+#   mtv3-rknn-cls  model.onnx [dataset.txt] [--size 64] [--output model.rknn]
+_mtv3_rknn() {
+    local script=$1; shift
+    if ! python3 -c 'import pkgutil, sys; sys.exit(pkgutil.find_loader("rknn") is None)' 2>/dev/null; then
+        echo "RKNN Toolkit is not installed in this image: build it with" >&2
+        echo "  sh board/mtv3-rv1126/docker/build-image.sh --rknn" >&2
+        return 1
+    fi
+    python3 "$script" "$@"
+}
+mtv3-rknn-yolo() { _mtv3_rknn "$MTV3_REPO/common/config/nn/onnx2rknn_yolo.py" "$@"; }
+mtv3-rknn-cls()  { _mtv3_rknn "$MTV3_REPO/common/nn/onnx2rknn.py" "$@"; }
+
 if [ -t 1 ] && [ -n "${PS1:-}" ]; then
     PS1='\[\e[1;32m\]mtv3-sdk\[\e[0m\]:\w\$ '
 fi

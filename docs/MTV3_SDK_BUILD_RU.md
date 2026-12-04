@@ -72,6 +72,10 @@ sh board/mtv3-rv1126/docker/init-sdk.sh            # полный SDK
 sh board/mtv3-rv1126/docker/init-sdk.sh --bsp      # или только BSP
 ```
 
+По умолчанию берётся манифест релиза v2.3.3b, под который сделан `mtv3-bsp`; ключ
+`--latest` переключает на указатель `rv1126_rv1109_linux_ai_camera_release.xml`, который
+Firefly передвигает при каждом релизе.
+
 Скрипт выполняет внутри контейнера, с историей глубины 1
 (`MTV3_REPO_DEPTH=0` даёт полную историю):
 
@@ -80,7 +84,8 @@ cd /proj/rv1126_sdk_ai
 repo init --no-clone-bundle \
      --repo-url https://gitlab.com/firefly-linux/git-repo.git \
      -u https://gitlab.com/firefly-linux/manifests.git \
-     -b master -m rv1126_rv1109_linux_ai_camera_release.xml --depth=1
+     -b master \
+     -m rv1126_rv1109/rv1126_rv1109_linux_ai_camera_release_20241012_v2.3.3b.xml --depth=1
 repo sync -c --no-tags --no-clone-bundle -j4 --fail-fast
 ```
 
@@ -189,11 +194,12 @@ mtv3-bsp init-layout       создать пустую структуру кат
 
 ## 6. Рабочий цикл с mtv3-bsp
 
-Клонировать `mtv3-bsp` рядом с `mtv3-vision` и передавать его путь в
-`MTV3_BSP`; `run-sdk.sh` смонтирует его в `/work/mtv3-bsp`:
+Клонировать `mtv3-bsp` рядом с `mtv3-vision`: `run-sdk.sh` сам найдёт каталог
+`mtv3-bsp` или `mtv3-bsp-clean` и смонтирует его в `/work/mtv3-bsp`. Другой путь
+задаётся переменной `MTV3_BSP`:
 
 ```sh
-export MTV3_BSP=$HOME/Work/Zarnitza/sw/mtv3-bsp
+export MTV3_BSP=$HOME/Work/Zarnitza/sw/mtv3-bsp     # только если каталог лежит не рядом
 sh board/mtv3-rv1126/docker/run-sdk.sh
 ```
 

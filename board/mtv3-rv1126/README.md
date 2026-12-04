@@ -147,10 +147,10 @@ SDK в образ **не входит**. Он живёт либо в docker volu
 ```sh
 cd mtv3-vision
 sh board/mtv3-rv1126/docker/build-image.sh            # образ mtv3-rv1126-sdk:latest
-sh board/mtv3-rv1126/docker/init-sdk.sh               # SDK из GitLab (repo init/sync), или:
+sh board/mtv3-rv1126/docker/init-sdk.sh               # SDK v2.3.3b из GitLab (repo init/sync), или:
 sh board/mtv3-rv1126/docker/import-sdk.sh \
    /path/to/rv1126_rv1109_linux_ai_camera_release_20210306.tgz   # из tar-архива, md5 рядом — проверится
-MTV3_BSP=/path/to/mtv3-bsp sh board/mtv3-rv1126/docker/run-sdk.sh   # интерактивный shell
+sh board/mtv3-rv1126/docker/run-sdk.sh                # интерактивный shell
 ```
 
 Внутри контейнера SDK доступен как `/proj/rv1126_sdk_ai`, репозиторий — как
@@ -176,17 +176,32 @@ MTV3_USB=1 sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc \
    'rkdeveloptool ld && cd $RV1126_SDK && ./rkflash.sh'   # или upgrade_tool uf rockdev/update.img
 ```
 
-Конвертация моделей внутри той же среды (образ с RKNN Toolkit собирается
-отдельно, ~3 ГБ):
+Полный цикл одной командой (изменения платы, U-Boot, ядро, rootfs, SeeSharp, демон,
+`rockdev/update.img`); `mtv3-bsp` или `mtv3-bsp-clean`, лежащий рядом с `mtv3-vision`,
+монтируется сам, другой путь задаётся `MTV3_BSP`:
+
+```sh
+sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc mtv3-build-all
+```
+
+Конвертация моделей внутри той же среды. Образ с RKNN Toolkit (тег `rknn`, на ~3 ГБ
+больше) включает всё из `latest`; если он собран, `run-sdk.sh` берёт его сам:
 
 ```sh
 sh board/mtv3-rv1126/docker/build-image.sh --rknn
-MTV3_SDK_TAG=rknn sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc \
-   'cd board/mtv3-rv1126 && make yolo-rknn DATASET=/work/mtv3-vision/dataset.txt'
+sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc \
+   'mtv3-rknn-yolo common/models/yolo11n.onnx dataset.txt --size 640'
+sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc \
+   'mtv3-rknn-cls common/models/simple_classifier.onnx dataset.txt'
 ```
 
-Windows: команды выполнять из WSL2 (Docker Desktop с WSL-бэкендом); репозиторий
-держать в файловой системе WSL (`~/proj`), а не на `/mnt/c`.
+Процессор хоста должен поддерживать AVX (требование TensorFlow внутри тулкита).
+
+Windows: нужен Docker Desktop с WSL-бэкендом, команды выполняются из WSL2 или Git Bash.
+Репозитории могут лежать на диске Windows: `.gitattributes` держит скрипты с LF, а
+`mtv3-bsp apply` сам убирает CRLF у файлов `mtv3-bsp` во временной копии. SDK держите в
+docker volume (по умолчанию), а не в каталоге Windows: сборка на `/mnt/c` идёт в разы
+медленнее, и buildroot нужны права и регистр имён файловой системы Linux.
 
 1. **Rootfs (defconfig, сборка вне conda).** Python-строки, если добавлялись,
    убрать (`BR2_PACKAGE_PYTHON3`, `BR2_PACKAGE_PYTHON_NUMPY`,

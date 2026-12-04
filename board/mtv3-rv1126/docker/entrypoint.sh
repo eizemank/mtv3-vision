@@ -11,8 +11,10 @@ fi
 if [ ! -x "$sdk/build.sh" ] && [ "${MTV3_QUIET:-0}" != 1 ]; then
     cat >&2 <<MSG
 [mtv3-sdk] SDK not found in $sdk (no build.sh).
-[mtv3-sdk] Import it from the host:
-[mtv3-sdk]   sh board/mtv3-rv1126/docker/import-sdk.sh /path/to/rv1126_rv1109_linux_ai_camera_release_20210306.tgz
+[mtv3-sdk] Get it on the host (Firefly SDK v2.3.3b from GitLab, ~20 GB):
+[mtv3-sdk]   sh board/mtv3-rv1126/docker/init-sdk.sh
+[mtv3-sdk] or import a release archive:
+[mtv3-sdk]   sh board/mtv3-rv1126/docker/import-sdk.sh /path/to/sdk.tgz
 [mtv3-sdk] or mount an unpacked tree: RV1126_SDK=/path/to/rv1126_sdk_ai sh board/mtv3-rv1126/docker/run-sdk.sh
 MSG
 fi

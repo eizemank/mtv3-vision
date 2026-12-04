@@ -3,7 +3,9 @@
 #                 make rknn       (RGA+RKNN пример, нужны librga/librknn_api)
 #                 make deploy     (копия на SD, путь поправить)
 
-SDK     ?= $(HOME)/proj/rv1126_sdk_ai
+# путь к SDK: переменная окружения RV1126_SDK (в контейнере mtv3-rv1126-sdk задана),
+# как в toolchain-rv1126.cmake; иначе каталог по умолчанию
+SDK     ?= $(if $(RV1126_SDK),$(RV1126_SDK),$(HOME)/proj/rv1126_sdk_ai)
 OUT     ?= $(SDK)/buildroot/output/rockchip_rv1126_rv1109_mtv3
 CC      := $(OUT)/host/bin/arm-linux-gnueabihf-gcc
 SYSROOT := $(OUT)/staging

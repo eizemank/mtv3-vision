@@ -38,9 +38,11 @@ sh board/mtv3-rv1126/docker/init-sdk.sh
 ```
 
 Внутри контейнера выполняется `repo init` манифеста
-`rv1126_rv1109_linux_ai_camera_release.xml` из `https://gitlab.com/firefly-linux/manifests`
-(тег `rv1126_rv1109_ai/linux_release_v2.3.3b`: ядро 4.19.111, buildroot 2018.02, U-Boot
-2017.09) и `repo sync` всех проектов, включая `external/*`, `app/*` и `buildroot/dl`.
+`rv1126_rv1109/rv1126_rv1109_linux_ai_camera_release_20241012_v2.3.3b.xml` из
+`https://gitlab.com/firefly-linux/manifests` (тег `rv1126_rv1109_ai/linux_release_v2.3.3b`:
+ядро 4.19.111, buildroot 2018.02, U-Boot 2017.09) и `repo sync` всех проектов, включая
+`external/*`, `app/*` и `buildroot/dl`. Релиз зафиксирован, потому что под него сделаны
+overlay и patches платы; текущий релиз Firefly берётся ключом `--latest`.
 Повторное обновление: `init-sdk.sh --sync`. Воспроизводимая ревизия:
 `init-sdk.sh --pinned mtv3-bsp/manifest/pinned.xml`.
 
@@ -56,9 +58,13 @@ sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc 'cd $RV1126_SDK && ls && ./build
 содержимым становится каталог `mtv3-bsp-clean/` (overlay, patches, review, README):
 
 ```sh
-export MTV3_BSP=$HOME/Work/Zarnitza/sw/mtv3-bsp
 sh board/mtv3-rv1126/docker/run-sdk.sh              # интерактивный shell, mtv3-bsp смонтирован в /work/mtv3-bsp
 ```
+
+`run-sdk.sh` сам находит каталог `mtv3-bsp` или `mtv3-bsp-clean` рядом с `mtv3-vision` и
+печатает выбранный путь; другое расположение задаётся переменной `MTV3_BSP=/abs/path`.
+В Windows каталог может быть обычным checkout'ом с CRLF: `mtv3-bsp apply` накладывает
+файлы такими, как они записаны в git, через временную копию.
 
 Дальше все команды выполняются внутри контейнера (приглашение `mtv3-sdk:`):
 
@@ -74,11 +80,11 @@ mtv3-bsp status                                     # по репозитори�
 rkispp, CMA), U-Boot (`rv1126-u-boot.dtsi`, eMMC tuning), buildroot (opencv3 + aruco) и
 post-build-скрипт, который кладёт mtv3-vision в rootfs. Каталог `review/` не применяется.
 
-Патч opencv3/aruco ждёт архив contrib в `buildroot/dl`:
+Патч opencv3/aruco ждёт архив contrib в `buildroot/dl`, а SeeSharp — заголовок
+`nlohmann/json.hpp`; оба файла скачивает одна команда:
 
 ```sh
-wget -O $RV1126_SDK/buildroot/dl/opencv_contrib-3.3.0.tar.gz \
-     https://github.com/opencv/opencv_contrib/archive/3.3.0.tar.gz
+mtv3-fetch-deps
 ```
 
 ## 4. Выбор платы
@@ -136,10 +142,6 @@ $RV1126_SDK/buildroot/output/rockchip_rv1126_rv1109_mtv3/staging/usr/lib/librknn
 ## 8. SeeSharp и демон камеры
 
 ```sh
-mkdir -p /work/mtv3-vision/cpp/SeeSharp/third_party/nlohmann
-wget -O /work/mtv3-vision/cpp/SeeSharp/third_party/nlohmann/json.hpp \
-     https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp   # один раз
-
 mtv3-cmake                                          # cpp/SeeSharp/build-rv1126/mainCV + config.json
 mtv3-daemon                                         # board/mtv3-rv1126/mtv3_cam_daemon
 ```
@@ -153,8 +155,10 @@ mtv3-daemon                                         # board/mtv3-rv1126/mtv3_cam
 Модели нейросетей не обязательны для режимов aruco, blob, line и circle. Для
 `object_detection` и `classification` положите `*.rknn` и `coco.names` в
 `common/models/`: post-build-скрипт скопирует их в `/opt/seesharp`. Конвертация ONNX в
-RKNN выполняется в образе со стадией `--rknn` (см. `board/mtv3-rv1126/README.md`,
-раздел «YOLO на RKNN»).
+RKNN выполняется в образе с RKNN Toolkit 1.6.1 (`build-image.sh --rknn`) командами
+`mtv3-rknn-yolo model.onnx dataset.txt --size 640` и `mtv3-rknn-cls model.onnx dataset.txt`;
+требования к модели и к `dataset.txt` — в `board/mtv3-rv1126/README.md`, раздел
+«YOLO на RKNN».
 
 ## 9. Rootfs, второй проход, и образы
 
@@ -176,10 +180,12 @@ FIT-формата U-Boot не создаётся, это нормально. Р
 Один прогон без интерактивного shell:
 
 ```sh
-MTV3_BSP=$HOME/Work/Zarnitza/sw/mtv3-bsp sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc \
-  'mtv3-bsp apply && sdk mtv3-rv1126.mk && sdk uboot && sdk kernel && sdk rootfs && \
-   mtv3-cmake && mtv3-daemon && sdk rootfs && sdk firmware && sdk updateimg'
+sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc mtv3-build-all
 ```
+
+`mtv3-build-all` выполняет шаги 3–9 подряд: `mtv3-bsp apply` (если плата ещё не наложена),
+`mtv3-fetch-deps`, `sdk mtv3-rv1126.mk`, `sdk uboot`, `sdk kernel`, `sdk rootfs`,
+`mtv3-cmake`, `mtv3-daemon`, снова `sdk rootfs`, `sdk firmware`, `sdk updateimg`.
 
 ## 10. Прошивка через rkdeveloptool
 

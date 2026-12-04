@@ -1,0 +1,12 @@
+# Файлы, которые исполняются в Linux (контейнер сборки, WSL) или попадают на модуль,
+# всегда извлекаются с LF, даже при core.autocrlf=true в Windows: с CRLF не работают
+# shebang, COPY в Docker-образ, скрипты rootfs и Makefile.
+*.sh            text eol=lf
+*.py            text eol=lf
+*.cmake         text eol=lf
+*.mk.add        text eol=lf
+Makefile        text eol=lf
+Dockerfile      text eol=lf
+bashrc.sdk      text eol=lf
+S60mtv3         text eol=lf
+*.service       text eol=lf

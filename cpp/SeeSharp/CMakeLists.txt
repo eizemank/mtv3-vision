@@ -108,6 +108,11 @@ endif()
 
 target_link_libraries(mainCV PRIVATE ${OpenCV_LIBS}
     nlohmann_json::nlohmann_json Threads::Threads)
+# GCC 8 (тулчейн RV1126, gcc-arm-8.3): std::filesystem лежит в отдельной libstdc++fs,
+# без неё линковка падает на undefined reference to std::filesystem::...
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9.1)
+    target_link_libraries(mainCV PRIVATE stdc++fs)
+endif()
 if(WIN32)
     # WinSock2 для HTTP/UDP/WebSocket; _WIN32_WINNT >= Vista ради inet_pton/WSAPoll
     target_compile_definitions(mainCV PRIVATE _WIN32_WINNT=0x0601 WIN32_LEAN_AND_MEAN NOMINMAX)

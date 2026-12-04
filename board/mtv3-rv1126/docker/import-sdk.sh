@@ -16,7 +16,12 @@ IMAGE=${MTV3_SDK_IMAGE:-mtv3-rv1126-sdk}
 TAG=${MTV3_SDK_TAG:-latest}
 SDK_VOLUME=${MTV3_SDK_VOLUME:-mtv3-rv1126-sdk}
 
-TGZ_DIR=$(CDPATH= cd -- "$(dirname -- "$TGZ")" && pwd)
+# Git Bash (MSYS) переписывает аргументы, похожие на пути; docker.exe нужны как есть.
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) TGZ_DIR=$(CDPATH= cd -- "$(dirname -- "$TGZ")" && pwd -W) ;;
+    *) TGZ_DIR=$(CDPATH= cd -- "$(dirname -- "$TGZ")" && pwd) ;;
+esac
 TGZ_NAME=$(basename -- "$TGZ")
 
 if ! docker image inspect "$IMAGE:$TAG" >/dev/null 2>&1; then

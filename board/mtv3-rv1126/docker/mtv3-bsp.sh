@@ -127,6 +127,38 @@ require_clean() {
     fi
 }
 
+# mtv3-bsp, извлечённый git'ом в Windows (каталог хоста смонтирован в контейнер): текстовые
+# файлы лежат с CRLF (core.autocrlf=true), а права на исполнение не хранятся. В SDK файлы
+# должны попасть такими, как записаны в git, иначе `git am` не накладывает патчи, а dts,
+# defconfig и скрипты получают \r. Для apply делается временная копия: CR убирается только
+# у файлов, у которых в индексе LF, права берутся из индекса. Сам mtv3-bsp не изменяется.
+STAGE=
+stage_source() {
+    git -C "$BSP" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+    local crlf filemode f meta
+    crlf=$(git -C "$BSP" ls-files --eol -- overlay patches |
+           awk -F'\t' '$1 ~ /^i\/lf +w\/crlf/ {print $2}')
+    filemode=$(git -C "$BSP" config --get core.filemode || echo true)
+    [ -n "$crlf" ] || [ "$filemode" = false ] || return 0
+
+    STAGE=$(mktemp -d)
+    trap 'rm -rf "$STAGE"' EXIT
+    for f in overlay patches; do
+        [ -d "$BSP/$f" ] && cp -R "$BSP/$f" "$STAGE/"
+    done
+    if [ -n "$crlf" ]; then
+        while IFS= read -r f; do
+            sed -i 's/\r$//' "$STAGE/$f"
+        done <<< "$crlf"
+        log "mtv3-bsp is checked out with CRLF: $(printf '%s\n' "$crlf" | wc -l) files converted to LF in a temporary copy"
+    fi
+    while IFS=$'\t' read -r meta f; do
+        [ -f "$STAGE/$f" ] || continue
+        case "$meta" in 100755*) chmod 0755 "$STAGE/$f" ;; *) chmod 0644 "$STAGE/$f" ;; esac
+    done < <(git -C "$BSP" ls-files -s -- overlay patches)
+    BSP=$STAGE
+}
+
 # ---------------------------------------------------------------- commands
 cmd_init_layout() {
     mkdir -p "$BSP/overlay" "$BSP/patches" "$BSP/manifest"
@@ -154,6 +186,7 @@ cmd_apply() {
     [ "${1:-}" = "--force" ] && force=1
     [ -d "$BSP" ] || die "mtv3-bsp not found: $BSP (mount it: MTV3_BSP=/path sh run-sdk.sh)"
     [ -d "$SDK" ] || die "SDK not found: $SDK"
+    stage_source
 
     local repos repo dir
     repos=$( { overlay_repos; patch_repos; } | sort -u)
