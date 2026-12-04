@@ -12,7 +12,14 @@ SYSROOT := $(OUT)/staging
 YOLO_DIR ?= ../../common/models
 YOLO_ONNX ?= $(YOLO_DIR)/yolo11n.onnx
 YOLO_RKNN ?= $(YOLO_DIR)/yolo11n.rknn
+# ONNX для RKNN Toolkit 1.x: opset <= 11. Файл из yolo-download (opset 19) годится только
+# для OpenCV DNN; этот получают на хосте с Ultralytics:
+#   yolo export model=yolo11n.pt format=onnx opset=11 imgsz=640 simplify=True
+YOLO_RKNN_ONNX ?= $(YOLO_DIR)/yolo11n_opset11.onnx
 RKNN_PYTHON ?= python3
+# стандартный классификатор: SqueezeNet 1.1, ImageNet, вход 224, нормализация ImageNet
+CLS_ONNX ?= $(YOLO_DIR)/imagenet_squeezenet1.1.onnx
+CLS_RKNN ?= $(YOLO_DIR)/imagenet_squeezenet1.1.rknn
 
 # если rkisp2-config.h не попал в sysroot — локальная копия ТОЛЬКО этого
 # заголовка (весь kernel/include/uapi в -I нельзя: его videodev2.h тянет
@@ -46,17 +53,39 @@ mtv3_rga_rknn: mtv3_rga_rknn.c
 	$(CC) $(CFLAGS) -I$(RKNN_SYS)/usr/include/rknn \
 		-o $@ $< -lrga $(RKNN_SYS)/usr/lib/librknn_api.so -lpthread -ldl $(LDLIBS)
 
-.PHONY: yolo-download yolo-rknn
+.PHONY: yolo-download yolo-rknn classifier-download classifier-rknn models-rknn
 yolo-download:
 	sh ./download_yolo11n.sh $(YOLO_DIR)
 
-yolo-rknn: $(YOLO_ONNX)
+yolo-rknn: $(YOLO_RKNN_ONNX)
 	@test -n "$(DATASET)" || (echo "Usage: make yolo-rknn DATASET=/path/to/dataset.txt" >&2; exit 1)
 	$(RKNN_PYTHON) ../../common/config/nn/onnx2rknn_yolo.py \
-		$(YOLO_ONNX) $(DATASET) --size 640 --output $(YOLO_RKNN)
+		$(YOLO_RKNN_ONNX) $(DATASET) --size 640 --output $(YOLO_RKNN)
 
 $(YOLO_ONNX):
 	$(MAKE) yolo-download
+
+$(YOLO_RKNN_ONNX):
+	@echo "$@ is missing: export it on a host with Ultralytics:" >&2
+	@echo "  yolo export model=yolo11n.pt format=onnx opset=11 imgsz=640 simplify=True" >&2
+	@exit 1
+
+# DATASET для обеих моделей необязателен: без него модель не квантуется (fp16) и
+# работает на NPU заметно медленнее. yolo-rknn выше DATASET требует.
+classifier-download:
+	sh ./download_classifier.sh $(YOLO_DIR)
+
+classifier-rknn: $(CLS_ONNX)
+	$(RKNN_PYTHON) ../../common/nn/onnx2rknn.py $(CLS_ONNX) $(DATASET) --size 224 \
+		--mean 0.485,0.456,0.406 --std 0.229,0.224,0.225 --output $(CLS_RKNN)
+
+$(CLS_ONNX):
+	$(MAKE) classifier-download
+
+# обе стандартные модели для rootfs (post-build берёт их из common/models)
+models-rknn: $(YOLO_RKNN_ONNX) classifier-rknn
+	$(RKNN_PYTHON) ../../common/config/nn/onnx2rknn_yolo.py \
+		$(YOLO_RKNN_ONNX) $(DATASET) --size 640 --output $(YOLO_RKNN)
 
 SDCARD ?= /media/$(USER)/USD
 deploy: all

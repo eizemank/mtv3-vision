@@ -16,11 +16,6 @@ ClassifierProcessor::ClassifierProcessor(const ClassifierParams& params,
 {
     if (params_.regionMode == ClassifierRegionMode::Blob && !regionSource_)
         throw std::runtime_error("ClassifierProcessor: region_mode=blob needs a blob detector");
-#ifdef MTV3_BOARD
-    if (!net_.init(params_.modelRknn))
-        throw std::runtime_error("ClassifierProcessor: rknn init failed: " +
-                                 params_.modelRknn);
-#else
     if (!params_.classNamesFile.empty())
     {
         std::ifstream labels(params_.classNamesFile);
@@ -29,13 +24,22 @@ ClassifierProcessor::ClassifierProcessor(const ClassifierParams& params,
                                      params_.classNamesFile);
         std::string label;
         while (std::getline(labels, label))
+        {
+            if (!label.empty() && label.back() == '\r')
+                label.pop_back();
             if (!label.empty())
                 params_.classNames.push_back(label);
+        }
     }
-    if (params_.mean.size() != 3 || params_.standardDeviation.size() != 3)
-        throw std::runtime_error("ClassifierProcessor: mean/std must have 3 values");
     if (params_.centerCrop && params_.resizeSize < params_.inputSize)
         throw std::runtime_error("ClassifierProcessor: resize_size must be >= input_size");
+#ifdef MTV3_BOARD
+    if (!net_.init(params_.modelRknn))
+        throw std::runtime_error("ClassifierProcessor: rknn init failed: " +
+                                 params_.modelRknn);
+#else
+    if (params_.mean.size() != 3 || params_.standardDeviation.size() != 3)
+        throw std::runtime_error("ClassifierProcessor: mean/std must have 3 values");
     if (!std::filesystem::is_regular_file(params_.modelOnnx))
         throw std::runtime_error("ClassifierProcessor: model " + params_.modelOnnx +
             " not found: train and deploy a classifier in the training mode (/train), "

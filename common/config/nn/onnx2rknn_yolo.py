@@ -52,6 +52,60 @@ def parse_args():
     return parser.parse_args()
 
 
+def prepare_onnx(path, output):
+    """RKNN Toolkit 1.6.1 reads ONNX opset <= 11 and cannot import the two Slice
+    nodes of the YOLO box decoder (lt, rb = distance.chunk(2)): they are replaced
+    by one equivalent Split. Returns the path of the model to load."""
+    import onnx
+    from onnx import helper, numpy_helper
+
+    model = onnx.load(path)
+    opset = max(item.version for item in model.opset_import if item.domain in ("", "ai.onnx"))
+    if opset > 11:
+        sys.exit(
+            "ONNX opset {} is not supported by RKNN Toolkit 1.x (<= 11). Export the "
+            "model again, e.g.: yolo export model=yolo11n.pt format=onnx opset=11 "
+            "imgsz=640 simplify=True".format(opset))
+    graph = model.graph
+    constants = {item.name: numpy_helper.to_array(item) for item in graph.initializer}
+    for node in graph.node:
+        if node.op_type == "Constant":
+            constants[node.output[0]] = numpy_helper.to_array(node.attribute[0].t)
+
+    def bounds(node):
+        values = [constants.get(name) for name in node.input[1:4]]
+        if len(values) != 3 or any(value is None or value.size != 1 for value in values):
+            return None
+        return tuple(int(value.ravel()[0]) for value in values)   # start, end, axis
+
+    by_input = {}
+    for node in graph.node:
+        if node.op_type == "Slice" and bounds(node) is not None:
+            by_input.setdefault(node.input[0], []).append(node)
+    replaced = 0
+    for source, nodes in by_input.items():
+        if len(nodes) != 2:
+            continue
+        first, second = sorted(nodes, key=lambda node: bounds(node)[0])
+        (start1, end1, axis1), (start2, end2, axis2) = bounds(first), bounds(second)
+        half = end1
+        if not (axis1 == axis2 and start1 == 0 and start2 == half and half > 0 and end2 >= 2 * half):
+            continue
+        split = helper.make_node("Split", [source], [first.output[0], second.output[0]],
+                                 name=first.name + "_split", axis=axis1, split=[half, half])
+        position = min(list(graph.node).index(first), list(graph.node).index(second))
+        graph.node.remove(first)
+        graph.node.remove(second)
+        graph.node.insert(position, split)
+        replaced += 1
+    if not replaced:
+        return path
+    prepared = os.path.splitext(output)[0] + ".rknn-input.onnx"
+    onnx.save(model, prepared)
+    print("replaced {} Slice pair(s) with Split: {}".format(replaced, prepared), flush=True)
+    return prepared
+
+
 def main():
     args = parse_args()
     require_avx()
@@ -67,12 +121,18 @@ def main():
     if result != 0:
         sys.exit("rknn.config failed: {}".format(result))
     print("[2/4] loading ONNX: {}".format(args.onnx), flush=True)
-    if rknn.load_onnx(model=args.onnx) != 0:
+    prepared = prepare_onnx(args.onnx, output)
+    if rknn.load_onnx(model=prepared) != 0:
         sys.exit("load_onnx failed")
+    if prepared != args.onnx:
+        os.remove(prepared)
     print("[3/4] building{}".format(
         " with quantization" if args.dataset is not None else ""), flush=True)
-    result = rknn.build(do_quantization=args.dataset is not None,
-                        dataset=args.dataset)
+    if args.dataset is not None:
+        result = rknn.build(do_quantization=True, dataset=args.dataset)
+    else:
+        # dataset=None тулкит 1.6.1 не принимает (AssertionError в load_input_meta)
+        result = rknn.build(do_quantization=False)
     if result != 0:
         sys.exit("build failed: {}".format(result))
     if args.dataset is None:

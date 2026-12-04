@@ -10,12 +10,12 @@ mkdir -p "$DEST_DIR"
 MODEL="$DEST_DIR/yolo11n.onnx"
 PART="$MODEL.part"
 
-curl --fail --location --retry 8 --retry-all-errors --connect-timeout 20 \
+curl --fail --location --retry 8 --connect-timeout 20 \
     --continue-at - --output "$PART" "$MODEL_URL"
 echo "$MODEL_SHA256  $PART" | sha256sum -c -
 mv "$PART" "$MODEL"
 
-curl --fail --location --retry 8 --retry-all-errors --connect-timeout 20 \
+curl --fail --location --retry 8 --connect-timeout 20 \
     --output "$DEST_DIR/coco.names" "$LABELS_URL"
 
 echo "Downloaded $MODEL and $DEST_DIR/coco.names"

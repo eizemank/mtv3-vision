@@ -160,7 +160,9 @@ def train_ultralytics(args, data, out, version, status):
 
     status.write(state="exporting")
     best = YOLO(str(model.trainer.best))
-    exported = Path(best.export(format="onnx", imgsz=image_size, opset=12,
+    # RKNN Toolkit 1.x (MTV3) reads ONNX opset <= 11; OpenCV DNN keeps opset 12
+    exported = Path(best.export(format="onnx", imgsz=image_size,
+                                opset=11 if args.rknn_python else 12,
                                 simplify=True, dynamic=False, nms=False))
     shutil.copy2(exported, out / "model.onnx")
     if args.rknn_python:

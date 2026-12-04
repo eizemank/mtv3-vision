@@ -1,10 +1,12 @@
 # /etc/profile.d/mtv3-sdk.sh — окружение login-shell в контейнере mtv3-rv1126-sdk.
 export RV1126_SDK="${RV1126_SDK:-/proj/rv1126_sdk_ai}"
 export RV1126_OUT="$RV1126_SDK/buildroot/output/rockchip_rv1126_rv1109_mtv3"
-# Тулчейн buildroot попадает в PATH, как только собран rootfs.
+# Тулчейн buildroot попадает в PATH, как только собран rootfs. Каталог добавляется в
+# КОНЕЦ: в host/bin buildroot лежат и свои python3, cmake, pkg-config; впереди системных
+# они подменяли бы их (python3 без RKNN Toolkit ломал конвертацию моделей).
 case ":$PATH:" in
     *":$RV1126_OUT/host/bin:"*) ;;
-    *) PATH="$RV1126_OUT/host/bin:$PATH" ;;
+    *) PATH="$PATH:$RV1126_OUT/host/bin" ;;
 esac
 export PATH
 
@@ -67,12 +69,12 @@ mtv3-build-all() {
 #   mtv3-rknn-cls  model.onnx [dataset.txt] [--size 64] [--output model.rknn]
 _mtv3_rknn() {
     local script=$1; shift
-    if ! python3 -c 'import pkgutil, sys; sys.exit(pkgutil.find_loader("rknn") is None)' 2>/dev/null; then
+    if ! /usr/bin/python3 -c 'import pkgutil, sys; sys.exit(pkgutil.find_loader("rknn") is None)' 2>/dev/null; then
         echo "RKNN Toolkit is not installed in this image: build it with" >&2
         echo "  sh board/mtv3-rv1126/docker/build-image.sh --rknn" >&2
         return 1
     fi
-    python3 "$script" "$@"
+    /usr/bin/python3 "$script" "$@"
 }
 mtv3-rknn-yolo() { _mtv3_rknn "$MTV3_REPO/common/config/nn/onnx2rknn_yolo.py" "$@"; }
 mtv3-rknn-cls()  { _mtv3_rknn "$MTV3_REPO/common/nn/onnx2rknn.py" "$@"; }

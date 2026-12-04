@@ -455,11 +455,14 @@
       "output_has_objectness": false
     },
     "classification": {
-      "model_onnx": "simple_classifier.onnx",
-      "model_rknn": "simple_classifier.rknn",
-      "input_size": 64,
+      "model_onnx": "imagenet_squeezenet1.1.onnx",
+      "model_rknn": "/opt/seesharp/imagenet_squeezenet1.1.rknn",
+      "class_names_file": "/opt/seesharp/imagenet.names",
+      "input_size": 224,
+      "resize_size": 256,
+      "center_crop": true,
       "score_threshold": 0.5,
-      "class_names": ["background", "target"],
+      "class_names": [],
       "region_mode": "whole",
       "roi": [0.25, 0.25, 0.5, 0.5],
       "blob_pattern_ids": [],

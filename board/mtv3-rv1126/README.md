@@ -197,6 +197,20 @@ sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc \
 
 Процессор хоста должен поддерживать AVX (требование TensorFlow внутри тулкита).
 
+Стандартные модели для rootfs (YOLO11n на COCO и классификатор SqueezeNet 1.1 на
+ImageNet) собираются одной целью; результат ложится в `common/models/`, откуда
+post-build-скрипт копирует `*.rknn` и `*.names` в `/opt/seesharp`:
+
+```sh
+sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc    'make -C board/mtv3-rv1126 models-rknn [DATASET=/work/mtv3-vision/dataset.txt]'
+```
+
+Для YOLO нужен `common/models/yolo11n_opset11.onnx`: RKNN Toolkit 1.x читает ONNX с
+opset не выше 11, а файл из `make yolo-download` (opset 19) подходит только OpenCV DNN.
+Экспорт на хосте с Ultralytics:
+`yolo export model=yolo11n.pt format=onnx opset=11 imgsz=640 simplify=True`.
+Без `DATASET` модели не квантуются (fp16) и работают на NPU заметно медленнее.
+
 Windows: нужен Docker Desktop с WSL-бэкендом, команды выполняются из WSL2 или Git Bash.
 Репозитории могут лежать на диске Windows: `.gitattributes` держит скрипты с LF, а
 `mtv3-bsp apply` сам убирает CRLF у файлов `mtv3-bsp` во временной копии. SDK держите в
