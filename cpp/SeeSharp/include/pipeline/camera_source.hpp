@@ -50,11 +50,15 @@ public:
             {
                 std::cerr << "Camera " << device_ << " stopped delivering frames; "
                              "reopening every second" << std::endl;
-                if (!useMjpeg_)
-                    std::cerr << "  capture runs without MJPEG: uncompressed video "
-                                 "often exceeds the USB (usbip/hub) bandwidth; start "
-                                 "without --no-mjpeg or lower --width/--height/--fps"
-                              << std::endl;
+            }
+            // Несжатое видео часто не помещается в полосу USB (usbip, хаб), и
+            // камера замолкает. Камера без MJPEG запрос формата проигнорирует.
+            if (!useMjpeg_)
+            {
+                useMjpeg_ = true;
+                std::cerr << "  capture without MJPEG delivers no frames: uncompressed "
+                             "video often exceeds the USB (usbip/hub) bandwidth; "
+                             "retrying with MJPEG" << std::endl;
             }
             cap_.release();
             std::this_thread::sleep_for(std::chrono::seconds(1));

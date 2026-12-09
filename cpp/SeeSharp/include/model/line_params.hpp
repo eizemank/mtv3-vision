@@ -1,5 +1,7 @@
 #pragma once
 
+#include <opencv2/core.hpp>
+
 struct LineParams
 {
     double cannyThreshold1;
@@ -19,4 +21,5 @@ struct LineParams
     double roiWidth = 1.0;
     double roiHeight = 1.0;
     int maxLines = 100;
+    cv::Scalar drawColor{255, 255, 255};  // BGR, цвет линий на кадре результата
 };

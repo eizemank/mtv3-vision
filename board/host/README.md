@@ -202,6 +202,8 @@ sh board/host/run_camera_debug.sh --camera 0 --uart /dev/ttyUSB0 \
 Use `--no-mjpeg` only if the camera does not advertise an MJPEG capture mode:
 it selects the capture format and does not turn the web preview off. To run
 without video in the web UI pass `--no-preview` (`web_preview.enabled = false`).
+If the uncompressed capture stops delivering frames (typical for USB/IP),
+`mainCV` reopens the camera with MJPEG and logs the switch.
 
 Open the UI at `http://<host-ip>:8081/`. Receive metadata from another Ethernet
 computer:

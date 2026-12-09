@@ -10,6 +10,8 @@
 
 struct OneColorBlobParams
 {
+    cv::Scalar drawColor{0, 255, 0};       // BGR, рамка и подпись на кадре результата
+    cv::Scalar contourColor{0, 255, 255};  // BGR, контур на кадре результата
     int id;
     bool enabled = true;
     double minArea;

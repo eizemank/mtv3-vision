@@ -29,15 +29,25 @@ BlobMetaData convertDetectedBlobToMetaData(const DetectedBlob& detectedBlob)
 // Seems like we need to return result via parameters
 std::pair<cv::Mat, std::vector<BlobMetaData>> BlobProcessor::process(cv::Mat& frame)
 {
-    std::unordered_map<int, std::vector<DetectedBlob>> detectedOneColorBlobs = getOneColorBlobs(frame);
+    const bool multiColorEnabled =
+        params_.enableMultiColorDetection && !params_.multiColorBlobParams.empty();
+    // Одноцветные области нужны и связанным объектам как компоненты, поэтому
+    // ищутся, пока включена хотя бы одна из двух детекций.
+    std::unordered_map<int, std::vector<DetectedBlob>> detectedOneColorBlobs;
+    if (params_.enableOneColorDetection || multiColorEnabled)
+        detectedOneColorBlobs = getOneColorBlobs(frame);
 
     // If we want to show on result frame only searched blobs, then use binarisation
     //binariseFrame(frame, binarisedFrame, mask);
     std::vector<DetectedMulticolorBlob> multiColorBlobs;
-    if (params_.enableMultiColorDetection && !params_.multiColorBlobParams.empty())
+    if (multiColorEnabled)
     {
         multiColorBlobs = getMultiColorBlobs(detectedOneColorBlobs);
     }
+    // Отдельные области выключены: они послужили только компонентами связанных
+    // объектов и в метаданные и на кадр результата не выводятся.
+    if (!params_.enableOneColorDetection)
+        detectedOneColorBlobs.clear();
 
     // Prepare metadata
     std::vector<BlobMetaData> metaDataBlobs = getMetaDataBlobs(detectedOneColorBlobs);
@@ -512,17 +522,31 @@ void BlobProcessor::drawCountours(
 
     for (const auto& [patternId, blobs] : blobsByColorPattern)
     {
+        // Цвета рамки/подписи и контура задаются в цветовом шаблоне
+        cv::Scalar drawColor(0, 255, 0);
+        cv::Scalar contourColor(0, 255, 255);
+        for (const auto& pattern : params_.oneColorBlobParams)
+        {
+            if (pattern.id != patternId)
+                continue;
+            drawColor = pattern.drawColor;
+            contourColor = pattern.contourColor;
+            break;
+        }
+        std::vector<std::vector<cv::Point>> patternContours;
         for (const auto& blob : blobs)
         {
-            allContours.push_back(std::move(blob.contour));
-            cv::rectangle(resultFrame, blob.boundingBox, cv::Scalar(0, 255, 0), 2);
+            allContours.push_back(blob.contour);
+            patternContours.push_back(blob.contour);
+            cv::rectangle(resultFrame, blob.boundingBox, drawColor, 2);
             cv::circle(resultFrame, blob.center, 4, cv::Scalar(0, 0, 255), cv::FILLED);
             const std::string label = "Blob " + std::to_string(patternId) +
                 " area=" + std::to_string(cvRound(blob.area));
             cv::putText(resultFrame, label,
                         {blob.boundingBox.x, std::max(16, blob.boundingBox.y - 5)},
-                        cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 255, 0), 2);
+                        cv::FONT_HERSHEY_SIMPLEX, 0.5, drawColor, 2);
         }
+        cv::drawContours(resultFrame, patternContours, -1, contourColor, 2);
     }
 
     std::vector<std::vector<cv::Point>> multiColorContours;
@@ -594,7 +618,6 @@ void BlobProcessor::drawCountours(
         }
     }
 
-    cv::drawContours(resultFrame, allContours, -1, cv::Scalar(0, 255, 255), 2);
     cv::drawContours(resultFrame, multiColorContours, -1, cv::Scalar(0, 0, 255), 2);
     cv::putText(resultFrame,
                 "Blobs: " + std::to_string(allContours.size()) +

@@ -27,7 +27,10 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> LineProcessor::process(cv::Mat& fr
     cv::Canny(gray(roi), edges, params_.cannyThreshold1, params_.cannyThreshold2, params_.apertureSize, params_.useL2Gradient);
 
     std::vector<cv::Vec4i> lines;
-    cv::HoughLinesP(edges, lines, params_.rho, params_.theta, params_.threshold, params_.minLineLength, params_.maxLineGap);
+    // На маленькой области поиска крупный шаг по расстоянию даёт пустой накопитель
+    // Хафа (cv::HoughLinesP выходит за границы памяти), поэтому шаг ограничен.
+    const double rho = std::min(params_.rho, std::max(1.0, (roi.width + roi.height) / 8.0));
+    cv::HoughLinesP(edges, lines, rho, params_.theta, params_.threshold, params_.minLineLength, params_.maxLineGap);
 
     int acceptedLines = 0;
     for (const auto& line : lines)
@@ -40,7 +43,7 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> LineProcessor::process(cv::Mat& fr
             continue;
         if (acceptedLines++ >= params_.maxLines)
             break;
-        cv::line(resultFrame, pt1, pt2, cv::Scalar(255, 255, 255), 1);
+        cv::line(resultFrame, pt1, pt2, params_.drawColor, 1);
 
         BlobMetaData meta;
         meta.id = 0; // todo

@@ -298,20 +298,29 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> RknnYoloProcessor::process(cv::Mat
                                       ? params_.classNames[classId]
                                       : "class" + std::to_string(classId);
         BlobMetaData item;
-        cv::Scalar color(0, 220, 0);
+        cv::Scalar color(0, 220, 0);         // маска и контур
+        if (maskCount > 0)
+            color = yoloMaskColor(classId);
+        // Цвета класса из class_colors; без записи — цвет по умолчанию
+        cv::Scalar boxColor = color, labelColor = color;
+        if (const ClassColors* custom = findClassColors(params_.classColors, label, classId))
+        {
+            boxColor = custom->box.value_or(color);
+            labelColor = custom->label.value_or(color);
+            color = custom->contour.value_or(color);
+        }
         if (maskCount > 0)
         {
-            color = yoloMaskColor(classId);
             std::vector<float> coefficients(static_cast<size_t>(maskCount));
             for (int mask = 0; mask < maskCount; ++mask)
                 coefficients[mask] = value(sources[index], classEnd + mask);
             item.points = drawYoloMask(prototypes, maskHeight_, maskWidth_,
                                        coefficients.data(), box, geometry, color, result);
         }
-        cv::rectangle(result, box, color, maskCount > 0 ? 1 : 2);
+        cv::rectangle(result, box, boxColor, maskCount > 0 ? 1 : 2);
         cv::putText(result, label + " " + cv::format("%.2f", scores[index]),
                     {box.x, std::max(18, box.y)}, cv::FONT_HERSHEY_SIMPLEX,
-                    0.55, color, 2);
+                    0.55, labelColor, 2);
         item.id = classId;
         item.center = {box.x + box.width * 0.5f, box.y + box.height * 0.5f};
         item.area = scores[index];

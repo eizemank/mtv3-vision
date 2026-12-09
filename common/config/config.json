@@ -450,6 +450,7 @@
     "line_detection":
     {
       "canny_threshold1": 50.0,
+      "draw_color": "#ffffff",
       "canny_threshold2": 150.0,
       "canny_aperture_size": 3,
       "canny_l2_gradient": false,
@@ -468,6 +469,7 @@
     },
     "circle_detection": {
       "min_radius": 10.0,
+      "draw_color": "#00ff00",
       "max_radius": 200.0,
       "hough_param1": 100.0,
       "hough_param2": 50.0,
@@ -475,6 +477,7 @@
     },
     "aruco_detection": {
       "dictionary": "DICT_4X4_50",
+      "draw_color": "#00ff00",
       "marker_length": 0.05,
       "allowed_ids": [],
       "min_area": 100.0,

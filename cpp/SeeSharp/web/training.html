@@ -152,18 +152,35 @@ async function navigate(){
 }
 async function reloadProject(withImages){S.project=await api('projects/'+pid());if(withImages)S.images=await api('projects/'+pid()+'/images');}
 
+// Перерисовка страницы (смена языка, вкладки) не должна каждый раз открывать новое
+// соединение с видеопотоком: браузер держит не больше шести соединений с одним
+// адресом, а брошенные потоки закрывает не сразу, и после серии быстрых
+// перерисовок новому потоку соединения не достаётся — вместо видео чёрный
+// прямоугольник. Поэтому работающий <img> переносится в новую разметку, а
+// ненужный явно отключается от потока.
+function setMain(html){
+  const main=$('#main'),old={};
+  main.querySelectorAll('img[data-stream]').forEach(i=>{old[i.dataset.stream]=i;});
+  main.innerHTML=html;
+  main.querySelectorAll('img[data-stream]').forEach(i=>{
+    const keep=old[i.dataset.stream];
+    if(keep&&keep.naturalWidth>0){delete old[i.dataset.stream];i.replaceWith(keep);}
+    else i.src=i.dataset.stream+'?t='+Date.now();
+  });
+  Object.values(old).forEach(i=>i.removeAttribute('src'));
+}
 function render(){
   $('#backLink').textContent=L('← Детекторы','← Detectors');$('#langBtn').textContent=S.lang==='ru'?'EN':'RU';
   document.documentElement.lang=S.lang;
   const side=$('#side');
-  if(!S.project){side.hidden=true;$('#crumb').textContent='';$('#main').innerHTML=viewProjects();renderChips();return;}
+  if(!S.project){side.hidden=true;$('#crumb').textContent='';setMain(viewProjects());renderChips();return;}
   $('#crumb').textContent='/ '+S.project.name;
   const counts={annotate:S.images.filter(i=>!i.annotated).length,dataset:S.images.length,versions:S.project.versions.length,deploy:S.project.jobs.filter(j=>j.state==='done').length};
   side.hidden=false;
   side.innerHTML=`<div class="pname">${h(S.project.name)}</div>`+TABS.map(([id,icon,name])=>`<a href="#/p/${pid()}/${id}" class="${S.route.tab===id?'on':''}"><span class="ic">${icon}</span><span class="t">${name()}</span>${counts[id]!==undefined?`<span class="n">${counts[id]}</span>`:''}</a>`).join('')+
     `<div class="foot">${L('Свободно на диске','Free disk space')}: ${S.info.free_mb||0} MB<br>${h(S.info.board||'')}</div>`;
   const view={upload:viewUpload,annotate:viewAnnotate,dataset:viewDataset,versions:viewVersions,train:viewTrain,deploy:viewDeploy}[S.route.tab]||viewUpload;
-  $('#main').innerHTML=view();
+  setMain(view());
   if(S.route.tab==='upload')renderRecord();
   if(S.route.tab==='train'){updateTrainForm();refreshJob(true);}
   renderChips();
@@ -189,7 +206,7 @@ function closeModal(){$('#modal').hidden=true;}
 /* ---------- запись ---------- */
 function viewUpload(){
   return `<h1>${L('Запись видеопотока','Record video stream')}</h1><p class="sub">${L('Кадры входного видео сохраняются в проект с выбранной частотой. Двигайте объект и камеру, меняйте фон и освещение — датасет получится разнообразнее.','Frames of the input video are saved to the project at the chosen rate. Move the object and the camera, vary background and lighting for a more diverse dataset.')}</p>
-  <div class="grid g2"><div class="card"><img class="stream" src="/source.mjpg?t=${Date.now()}" alt=""></div>
+  <div class="grid g2"><div class="card"><img class="stream" data-stream="/source.mjpg" alt=""></div>
   <div class="card" id="recPanel"></div></div>`;
 }
 function renderRecord(){
@@ -384,7 +401,7 @@ function viewDeploy(){
   <div class="grid g2"><div>${done.map(j=>{const m=j.metrics||{};return `<div class="card" style="margin-bottom:12px"><div class="row"><h2 style="margin:0">${j.id}</h2><span class="mute small">${taskName(j.task)} · v${j.version} · ${h(j.base_model)} · ${j.image_size}px · ${j.epochs} ${L('эпох','epochs')} · ${fmtDate(j.finished)}</span><span class="grow"></span>${isActive(j)?`<span class="chip ok">● ${L('работает на устройстве','running on device')}</span>`:''}</div>
      <div class="mt">${metricTiles(j,m)}</div>
      <div class="row mt"><button class="pri" data-act="deploy" data-id="${j.id}">⬇ ${isActive(j)?L('Развернуть заново','Redeploy'):L('Развернуть на устройстве','Deploy to device')}</button><a class="btn" href="/train/api/projects/${pid()}/jobs/${j.id}/model.onnx">ONNX</a>${S.info.board==='mtv3'?`<a class="btn" href="/train/api/projects/${pid()}/jobs/${j.id}/model.rknn">RKNN</a>`:''}<span class="small mute">${j.classes.map(h).join(', ')}</span></div></div>`;}).join('')||`<div class="card empty">${L('Обученных моделей пока нет.','No trained models yet.')} <a href="#/p/${pid()}/train">${L('Обучение','Train')}</a></div>`}</div>
-  <div class="card"><h2>${L('Результат на устройстве','Live result')}</h2><img class="stream" src="/preview.mjpg?t=${Date.now()}" alt="">
+  <div class="card"><h2>${L('Результат на устройстве','Live result')}</h2><img class="stream" data-stream="/preview.mjpg" alt="">
    <p class="small mute mt">${L('Активная модель','Active model')}: <b>${h(active||'—')}</b><br>${L('Режим','Mode')}: ${h(S.info.processing_mode||'')}</p>
    <a class="btn sm" href="/">${L('Настройки детектора (порог уверенности, область классификации)','Detector settings (confidence, classified region)')}</a></div></div>`;
 }

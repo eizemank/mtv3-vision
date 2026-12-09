@@ -5,6 +5,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include "helper/class_colors.hpp"
+#include "helper/param_check.hpp"
+
 struct YoloParams
 {
     std::string modelOnnx = "yolo11n.onnx";
@@ -20,6 +23,7 @@ struct YoloParams
     int outputAttributes = 84;
     bool outputHasObjectness = false;
     int maskCoefficients = 0;            // YOLO-seg: 32; 0 — модель детекции
+    ClassColorMap classColors;           // цвета подписи, рамки и маски по классам
 };
 
 inline void from_json(const nlohmann::json& json, YoloParams& params)
@@ -37,4 +41,13 @@ inline void from_json(const nlohmann::json& json, YoloParams& params)
     params.outputAttributes = json.value("output_attributes", 84);
     params.outputHasObjectness = json.value("output_has_objectness", false);
     params.maskCoefficients = json.value("mask_coefficients", 0);
+    params.classColors = classColorsFromJson(json);
+
+    requireRange("object_detection.input_width", params.inputWidth, 32, 4096);
+    requireRange("object_detection.input_height", params.inputHeight, 32, 4096);
+    requireRange("object_detection.confidence_threshold", params.confidenceThreshold, 0, 1);
+    requireRange("object_detection.nms_threshold", params.nmsThreshold, 0, 1);
+    requireRange("object_detection.max_objects", params.maxObjects, 0, 10000);
+    requireRange("object_detection.output_attributes", params.outputAttributes, 5, 100000);
+    requireRange("object_detection.mask_coefficients", params.maskCoefficients, 0, 1024);
 }

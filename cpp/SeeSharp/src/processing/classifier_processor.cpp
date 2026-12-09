@@ -171,6 +171,14 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> ClassifierProcessor::process(cv::M
         snprintf(text, sizeof(text), "%s %.2f", label.c_str(), score);
         const bool accepted = score >= params_.scoreThreshold;
         const cv::Scalar color = accepted ? cv::Scalar(0, 220, 0) : cv::Scalar(128, 128, 128);
+        // Цвета класса из class_colors; результат ниже порога остаётся серым
+        cv::Scalar boxColor = color, labelColor = color;
+        if (const ClassColors* custom = accepted
+                ? findClassColors(params_.classColors, label, best) : nullptr)
+        {
+            boxColor = custom->box.value_or(color);
+            labelColor = custom->label.value_or(color);
+        }
 
         if (wholeFrame)
         {
@@ -181,16 +189,16 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> ClassifierProcessor::process(cv::M
                     margin, margin,
                     std::max(1, frame.cols - margin * 2),
                     std::max(1, frame.rows - margin * 2));
-                cv::rectangle(result, classificationBox, color, 3);
+                cv::rectangle(result, classificationBox, boxColor, 3);
             }
             cv::putText(result, text, { 10, 30 + 24 * textLine++ }, cv::FONT_HERSHEY_SIMPLEX,
-                        0.9, color, 2);
+                        0.9, labelColor, 2);
         }
         else
         {
-            cv::rectangle(result, area, color, accepted ? 2 : 1);
+            cv::rectangle(result, area, boxColor, accepted ? 2 : 1);
             const cv::Point origin(area.x + 2, std::max(14, area.y - 4));
-            cv::putText(result, text, origin, cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1);
+            cv::putText(result, text, origin, cv::FONT_HERSHEY_SIMPLEX, 0.5, labelColor, 1);
         }
 
         if (accepted)

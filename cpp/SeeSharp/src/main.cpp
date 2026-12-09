@@ -384,7 +384,8 @@ img{max-width:100%;border:1px solid #444}.streams{display:grid;grid-template-col
 .selectFrame{position:relative;display:inline-block;max-width:100%}.selectFrame img{display:block}.selectFrame canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
 .noVideo img,.noVideo canvas{display:none}.noVideoNote{display:none;padding:18px 8px;border:1px dashed #444;color:#888;font-size:13px}.noVideo .noVideoNote{display:block}
 #previewOff{display:none;margin:4px 0 10px;color:#888;font-size:13px}
-.blobSampler{display:flex;align-items:center;gap:8px;margin:6px 0 10px}.blobSampler input{width:55px;background:#222;color:#eee;border:1px solid #555;padding:4px}
+.row.classColorRow{flex-wrap:wrap;gap:6px 10px}.row.classColorRow label{flex:initial;display:flex;align-items:center;gap:4px}
+.blobSampler{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:6px 0 4px}.blobSampler input{width:55px;background:#222;color:#eee;border:1px solid #555;padding:4px}
 details{border:1px solid #383838;margin:6px 0;background:#161616}
 details>summary{padding:5px 8px;cursor:pointer;background:#1e1e1e;color:#cda;font-weight:bold}
 details details>summary{font-weight:normal;color:#9bd}
@@ -406,8 +407,9 @@ details details>summary{font-weight:normal;color:#9bd}
 #devTests{border-collapse:collapse;width:100%;font-size:13px}#devTests td{border-top:1px solid #333;padding:3px 6px;vertical-align:top}
 .pass{color:#8d8}.fail{color:#f88}.skip{color:#bb8}
 </style></head><body>
-<h3 id="appTitle">SeeSharp vision</h3><a id="trainLink" href="/train" style="float:right;color:#c9a7ff;border:1px solid #6d4bb0;padding:6px 12px;text-decoration:none">Обучение нейросети →</a><label><span id="languageLabel">Language</span> <select id="language" onchange="setLanguage(this.value)"><option value="ru">Русский</option><option value="en">English</option></select></label>
+<h3 id="appTitle">SeeSharp vision</h3><label><span id="languageLabel">Language</span> <select id="language" onchange="setLanguage(this.value)"><option value="ru">Русский</option><option value="en">English</option></select></label>
 <label class="hint"><input type="checkbox" id="devMode"> <span data-ru="Режим разработчика" data-en="Developer mode">Режим разработчика</span></label>
+<a id="trainLink" href="/train" style="display:inline-block;margin:4px 0 4px 12px;color:#c9a7ff;border:1px solid #6d4bb0;padding:6px 12px;text-decoration:none">Обучение нейросети →</a>
 <div class="layout"><div class="main">
 <div id="modes"></div>
 <h4><span id="parametersTitle">Параметры</span> <span class="hint" id="parametersHint">(секция активного режима + общие)</span></h4>
@@ -466,11 +468,11 @@ details details>summary{font-weight:normal;color:#9bd}
 </div>
 <aside class="side">
 <div id="previewOff">Web preview is disabled</div>
-<div class="streams" id="streams"><div id="srcCell" class="noVideo"><h4 id="sourceTitle">Source</h4><div class="selectFrame"><img id="src" alt=""><canvas id="selection"></canvas></div><div class="noVideoNote">No video</div></div>
-<div id="vCell" class="noVideo"><h4 id="resultTitle">Detection result</h4><img id="v" alt=""><div class="noVideoNote">No video</div></div></div>
+<div class="streams" id="streams"><div id="srcCell" class="noVideo"><h4 id="sourceTitle">Source</h4><div class="selectFrame"><img id="src" alt=""><canvas id="selection"></canvas></div><div class="noVideoNote">No video</div>
 <div class="blobSampler" id="blobSampler"><span id="blobPatternLabel">Blob pattern index</span><input id="blobPattern" type="number" min="0" value="0">
 <button id="configureBlobButton" onclick="configureBlobFromSelection()">Configure blob from selected contour</button>
-<span class="hint" id="blobSelectionHint">Hold the pointer and trace the object contour</span></div>
+<span class="hint" id="blobSelectionHint">Hold the pointer and trace the object contour</span></div></div>
+<div id="vCell" class="noVideo"><h4 id="resultTitle">Detection result</h4><img id="v" alt=""><div class="noVideoNote">No video</div></div></div>
 </aside></div>
 <script>
 )HTML"
@@ -591,6 +593,7 @@ function resizeSelectionOverlay(){
 }
 function selectionPoint(event){const rect=selectionCanvas.getBoundingClientRect();return{x:(event.clientX-rect.left)*selectionCanvas.width/rect.width,y:(event.clientY-rect.top)*selectionCanvas.height/rect.height};}
 function drawSelection(){selectionContext.clearRect(0,0,selectionCanvas.width,selectionCanvas.height);
+  if(cur!=='blob_detection')return;   // контур, компоненты и связи относятся только к режиму blobs
   Object.entries(linkedPoints).forEach(([patternIndex,points])=>{const pattern=(((cfgObj||{}).blob_detection||{}).multicolor_patterns||[])[Number(patternIndex)];if(!pattern)return;
     (pattern.links||[]).forEach(link=>{const ids=link.id.split('-').map(Number),a=points[ids[0]],b=points[ids[1]];if(!a||!b)return;
       selectionContext.strokeStyle=link.id==='0-1'?'#ffa500':'#00ffff';selectionContext.lineWidth=3;selectionContext.beginPath();selectionContext.moveTo(a.x*selectionCanvas.width,a.y*selectionCanvas.height);selectionContext.lineTo(b.x*selectionCanvas.width,b.y*selectionCanvas.height);selectionContext.stroke();});
@@ -658,7 +661,11 @@ let cur='', cfgObj={}, paramTab='detector';
 modes.forEach(m=>{const b=document.createElement('button');b.textContent=(modeNames[language]||modeNames.en)[m]||m;b.dataset.m=m;
 b.onclick=()=>{st.textContent=language==='ru'?'Запуск режима…':'Starting mode…';fetch('/mode/'+m).then(r=>r.text()).then(t=>{st.textContent=serverText(t);if(t.startsWith('mode='))load();}).catch(error=>{st.textContent=(language==='ru'?'Ошибка переключения режима: ':'Mode switch failed: ')+error.message;});};
 md.appendChild(b);});
-function mark(){[...md.children].forEach(b=>b.className=b.dataset.m===cur?'act':'');document.getElementById('blobSampler').style.display=cur==='blob_detection'?'flex':'none';updateStreams();}
+function mark(){[...md.children].forEach(b=>b.className=b.dataset.m===cur?'act':'');const blobMode=cur==='blob_detection';document.getElementById('blobSampler').style.display=blobMode?'flex':'none';
+  // Вне режима blobs разметка на исходном видео не рисуется и не принимает указатель;
+  // назначенные компоненты сохраняются и появятся снова при возврате в режим.
+  selectionCanvas.style.pointerEvents=blobMode?'':'none';if(!blobMode){selectionStart=null;selectionPolygon=null;linkedAction=null;linkPreview=null;}
+  updateStreams();drawSelection();}
 function setParamTab(tab){
   paramTab=tab;
   document.getElementById('detectorTab').className=tab==='detector'?'act':'';
@@ -725,7 +732,7 @@ Object.assign(ruLabels,{web_preview:'Веб-просмотр',jpeg_quality:'Ка
   resize_size:'Размер до центральной обрезки, пикс',center_crop:'Центральная обрезка вместо растяжения',swap_rb:'Поменять каналы R и B'});
 function fieldLabel(key){return language==='ru'?(ruLabels[key]||labels[key]||key.replaceAll('_',' ')):(labels[key]||key.replaceAll('_',' ').replace(/^./,c=>c.toUpperCase()));}
 // Пустая строка, если подробного описания нет: тогда у подписи нет ни подсказки, ни курсора «?».
-function fieldHint(key){return (language==='ru'?ruHints[key]:hints[key])||'';}
+function fieldHint(key,path){const base=(language==='ru'?ruHints[key]:hints[key])||'',section=path&&path.length===2?(stockHints[language]||stockHints.en)[path[0]]:null,stock=section&&section[key];return stock?(base?base+' ':'')+stock:base;}
 function t2(ru,en){return language==='ru'?ru:en;}
 function contextualFieldLabel(key,path){
   if(path[0]==='transports'&&path[1]==='uart_binary')return((language==='ru'?{enabled:'Включить метаданные UART',max_objects:'Максимум объектов в пакете'}:{enabled:'Enable UART metadata',max_objects:'Maximum objects per packet'})[key]||fieldLabel(key));
@@ -752,7 +759,7 @@ function pathInput(path){
 #include "web/param_meta_js.hpp"
 R"HTML(
 function fieldRow(key,val,path){
-  const r=el('div','row'), l=el('label'), text=el('span'), hint=fieldHint(key);
+  const r=el('div','row'), l=el('label'), text=el('span'), hint=fieldHint(key,path);
   text.textContent=contextualFieldLabel(key,path); l.appendChild(text); r.appendChild(l);
   // «?» и подсказка — только на самом тексте подписи и только когда есть описание
   if(hint){text.className='help';text.title=hint+' JSON key: '+key;}
@@ -773,6 +780,7 @@ function fieldRow(key,val,path){
       i.step=String(meta.step);if(meta.min!==undefined)i.min=meta.min;if(meta.max!==undefined)i.max=meta.max;}
     else if(Array.isArray(val)){i.type='text';i.value=val.join(', ');i.dataset.t='a';
       i.dataset.num=val.every(x=>typeof x==='number')?'1':'0';}
+    else if((key==='draw_color'||key==='contour_color')&&/^#[0-9a-f]{6}$/i.test(val)){i.type='color';i.value=val.toLowerCase();i.dataset.t='s';}
     else{i.type='text';i.value=val;i.dataset.t='s';}
   }
   i.title=hint?text.title:'JSON key: '+key; i.dataset.path=JSON.stringify(path); r.appendChild(i);
@@ -851,7 +859,7 @@ function renderLinkedBlobEditor(parent){
   const blob=cfgObj.blob_detection;if(!blob)return;
   const editor=el('div','linkedEditor'),title=el('h4');title.textContent=tr('linkedEditor');editor.appendChild(title);
   (blob.multicolor_patterns||[]).forEach((pattern,patternIndex)=>{
-    const section=el('details');section.open=true;const summary=el('summary');summary.textContent=(language==='ru'?'Составной объект ':'Composite object ')+pattern.id+' — '+pattern.nodes.length+(language==='ru'?' блобов, ':' blobs, ')+pattern.links.length+(language==='ru'?' связей':' links');section.appendChild(summary);
+    const section=el('details');keepOpen(section,'linked:'+patternIndex,true);const summary=el('summary');summary.textContent=(language==='ru'?'Составной объект ':'Composite object ')+pattern.id+' — '+pattern.nodes.length+(language==='ru'?' блобов, ':' blobs, ')+pattern.links.length+(language==='ru'?' связей':' links');section.appendChild(summary);
     const body=el('div','body'),countRow=el('div','row'),countLabel=el('label');countLabel.textContent=tr('components');countRow.appendChild(countLabel);
     const count=el('input');count.type='number';count.min='2';count.max='5';count.value=pattern.nodes.length;count.onchange=()=>setLinkedNodeCount(patternIndex,count.value);countRow.appendChild(count);body.appendChild(countRow);
     const guide=el('div','hint');guide.textContent=language==='ru'?'1. Задайте число компонентов. 2. Обведите каждый компонент на исходном видео через «Выбрать на видео» — это настроит его цветовой шаблон (как «Настроить blob по выделенному контуру») и запомнит положение. 3. Проведите связи между назначенными маркерами.':'1. Set component count. 2. Trace each component on the source video via "Select on video": it configures its color pattern (like "Configure blob from selected contour") and remembers the position. 3. Draw links between assigned markers.';body.appendChild(guide);
@@ -871,20 +879,48 @@ function renderLinkedBlobEditor(parent){
     const addLink=el('button');addLink.textContent='+ '+tr('manualLink');addLink.onclick=()=>addLinkedRelation(patternIndex);body.appendChild(addLink);section.appendChild(body);editor.appendChild(section);
   });parent.appendChild(editor);
 }
+// Форма перестраивается при каждом изменении конфигурации; раскрытые разделы
+// запоминаются по пути параметра и после перестройки остаются раскрытыми.
+const detailsState={};
+function keepOpen(d,key,open){d.dataset.key=key;d.open=key in detailsState?detailsState[key]:!!open;}
+// Цвета разметки по классам (classification, object_detection): строка на класс —
+// название, цвет подписи, цвет рамки и, для сегментации, цвет маски и контура.
+const classColorSections={classification:['label_color','box_color'],object_detection:['label_color','box_color','contour_color']};
+const classColorDefault='#00dc00';
+function editClassColors(section,change){cfgObj=collect();change(cfgObj[section].class_colors);render();}
+function renderClassColors(parent,section,list){
+  const keys=classColorSections[section],names={label_color:t2('Подпись','Label'),box_color:t2('Рамка','Box'),contour_color:t2('Маска и контур','Mask and contour')};
+  const d=el('details');keepOpen(d,JSON.stringify([section,'class_colors']),false);
+  const s=el('summary'),caption=el('span','help');caption.textContent=t2('Цвета классов','Class colors')+' ['+list.length+']';
+  caption.title=t2('Свои цвета подписи, рамки и контура для отдельных классов на изображении «Результат детекции». Класс указывается названием, как в подписи на кадре, или номером. Класс без записи рисуется цветом по умолчанию. На распознавание и метаданные не влияет.','Custom label, box and contour colors for individual classes on the result image. A class is given by its name, as in the label on the frame, or by its number. A class without an entry keeps the default color. Does not affect detection or metadata.')+' JSON key: class_colors';
+  s.appendChild(caption);d.appendChild(s);
+  const body=el('div','body'),known=el('datalist');known.id='classNames-'+section;
+  ((cfgObj[section]||{}).class_names||[]).forEach(name=>{const o=el('option');o.value=name;known.appendChild(o);});body.appendChild(known);
+  list.forEach((entry,index)=>{
+    const row=el('div','row classColorRow'),name=el('input');name.type='text';name.value=entry.class;name.placeholder=t2('название или номер класса','class name or number');
+    name.setAttribute('list',known.id);name.dataset.t='s';name.dataset.path=JSON.stringify([section,'class_colors',index,'class']);row.appendChild(name);
+    keys.forEach(key=>{const label=el('label'),text=el('span'),color=el('input');text.textContent=names[key];color.type='color';color.value=entry[key];color.dataset.t='s';
+      color.dataset.path=JSON.stringify([section,'class_colors',index,key]);label.appendChild(text);label.appendChild(color);row.appendChild(label);});
+    const remove=el('button','danger');remove.textContent=tr('remove');remove.onclick=()=>editClassColors(section,colors=>colors.splice(index,1));row.appendChild(remove);body.appendChild(row);});
+  const add=el('button');add.textContent='+ '+t2('Добавить класс','Add class');
+  add.onclick=()=>{detailsState[JSON.stringify([section,'class_colors'])]=true;editClassColors(section,colors=>colors.push({class:''}));};body.appendChild(add);
+  d.appendChild(body);parent.appendChild(d);
+}
 function buildForm(obj,path,parent,open){
   for(const k of Object.keys(obj)){
+    if(k==='class_colors'&&path.length===1&&classColorSections[path[0]]&&Array.isArray(obj[k])){renderClassColors(parent,path[0],obj[k]);continue;}
     if(path.length===3&&path[0]==='blob_detection'&&path[1]==='one_color_patterns'&&(k==='color_model'||legacyBlobColorFields.includes(k)))continue;
     const v=obj[k], p=path.concat([k]);
     const isObj=v&&typeof v==='object'&&!Array.isArray(v);
     const isObjArr=Array.isArray(v)&&v.some(x=>x&&typeof x==='object');
     if(isObj||isObjArr){
-      const d=el('details'); if(open)d.open=true;
+      const d=el('details'); keepOpen(d,JSON.stringify(p),open);
       const s=el('summary'); s.textContent=fieldLabel(k)+(isObjArr?' ['+v.length+']':''); d.appendChild(s);
       const b=el('div','body'); d.appendChild(b);
       if(isObj) buildForm(v,p,b,false);
       else v.forEach((item,idx)=>{
         if(item&&typeof item==='object'){
-          const dd=el('details'), ss=el('summary');
+          const dd=el('details'), ss=el('summary'); keepOpen(dd,JSON.stringify(p.concat([idx])),false);
           ss.textContent='['+idx+']'+(item.id!==undefined?'  id='+item.id:'');
           dd.appendChild(ss);
           const bb=el('div','body'); dd.appendChild(bb);
@@ -902,8 +938,11 @@ function render(){
   document.getElementById('form').style.display=rawMode?'none':'';
   if(rawMode){document.getElementById('cfg').value=JSON.stringify(cfgObj,null,2);return;}
   const showAll=document.getElementById('all').checked;
-  const f=document.getElementById('form'); f.innerHTML='';
+  const f=document.getElementById('form');
+  f.querySelectorAll('details[data-key]').forEach(d=>detailsState[d.dataset.key]=d.open);
+  f.innerHTML='';
   if(paramTab==='detector'&&cur==='blob_detection'&&!showAll)renderLinkedBlobEditor(f);
+  if(paramTab==='detector'&&stockModels[cur]&&cfgObj[cur]&&!showAll)renderStockModelButton(f,cur);
   const sub={};
   if(paramTab==='general')sub.general_params=cfgObj.general_params;
   else if(paramTab==='uart'){
@@ -929,9 +968,20 @@ function collect(){
   });
   return o;
 }
+// Цвет разметки детектора на кадре результата. В конфигурациях, сохранённых до
+// появления параметра, его нет: подставляется прежний цвет, чтобы поле было в форме.
+const drawColorDefaults={line_detection:'#ffffff',circle_detection:'#00ff00',aruco_detection:'#00ff00'};
 function normalizeConfig(config){
+  Object.entries(classColorSections).forEach(([section,keys])=>{const s=(config||{})[section];if(!s||typeof s!=='object')return;
+    if(!Array.isArray(s.class_colors))s.class_colors=[];
+    s.class_colors.forEach(entry=>{if(entry.class===undefined)entry.class='';entry.class=String(entry.class);
+      keys.forEach(key=>{if(!/^#[0-9a-f]{6}$/i.test(entry[key]||''))entry[key]=classColorDefault;});});});
+  if((config||{}).blob_detection)delete config.blob_detection.draw_color;   // у blobs цвета заданы в шаблонах
+  Object.entries(drawColorDefaults).forEach(([section,color])=>{const s=(config||{})[section];if(s&&typeof s==='object'&&s.draw_color===undefined)s.draw_color=color;});
   (((config||{}).blob_detection||{}).one_color_patterns||[]).forEach(pattern=>{
     if(pattern.enabled===undefined)pattern.enabled=true;
+    if(pattern.draw_color===undefined)pattern.draw_color='#00ff00';
+    if(pattern.contour_color===undefined)pattern.contour_color='#ffff00';
     normalizeBlobColor(pattern);
   });
   return config;
@@ -950,6 +1000,21 @@ function current(){
     catch(e){st.textContent=t2('Некорректный JSON: ','Invalid JSON: ')+e.message;return null;}
   }
   return collect();
+}
+// «Вернуть стандартную модель»: подставляет параметры модели, с которой
+// поставляется устройство (см. stockModels), и сразу применяет их. В файл
+// конфигурации они попадают только по «Сохранить»; «Откатить» возвращает прежние.
+let platformBoard='host';
+function restoreStockModel(section){
+  cfgObj=collect();Object.assign(cfgObj[section],stockModels[section](platformBoard));render();send('/apply');
+}
+function renderStockModelButton(parent,section){
+  const box=el('div','linkedEditor'),button=el('button'),note=el('span','hint');
+  button.textContent=t2('Вернуть стандартную модель','Restore the stock model');
+  button.title=t2('Подставляет пути, имена классов и параметры входа и выхода стандартной модели вместо своей обученной и сразу применяет их. Области классификации и пороги не меняет. Чтобы изменение осталось после перезапуска, нажмите «Сохранить»; «Откатить» возвращает сохранённую конфигурацию.','Fills in the paths, class names and input/output parameters of the stock model instead of your trained one and applies them at once. Classification regions and thresholds are kept. Press Save to keep the change after a restart; Revert restores the saved configuration.');
+  button.onclick=()=>restoreStockModel(section);
+  note.textContent=' '+(section==='object_detection'?'yolo11n (COCO)':'SqueezeNet 1.1 (ImageNet)');
+  box.appendChild(button);box.appendChild(note);parent.appendChild(box);
 }
 function send(ep){
   const o=current(); if(!o)return;
@@ -972,7 +1037,7 @@ function adminPost(body){fetch('/admin',{method:'POST',headers:admHeaders(),body
 function adminNetwork(){try{adminPost(JSON.parse(admNet.value));}catch(e){adminShow(e.message);}}
 // Администрирование есть только на модуле (MTV3/CM5): в хостовой сборке панель
 // скрыта, а при выключенном терминале его кнопка недоступна.
-function adminInfo(){fetch('/admin/info',{cache:'no-store'}).then(r=>r.json()).then(info=>{
+function adminInfo(){fetch('/admin/info',{cache:'no-store'}).then(r=>r.json()).then(info=>{platformBoard=info.board||'host';
   document.getElementById('adminPanel').hidden=!info.available;
   document.getElementById('admCmd').disabled=document.getElementById('admRun').disabled=!info.terminal_enabled;
   document.getElementById('admTerminalOff').hidden=!!info.terminal_enabled;}).catch(()=>{});}
@@ -1172,12 +1237,18 @@ static void controlServer(int port)
         if (req.compare(0, 16, "GET /admin/info ") == 0)
         {
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)
+            // board нужен странице, чтобы подставить пути стандартной модели
             sendResp(c, "application/json", nlohmann::json{
                 {"available", true},
+#ifdef MTV3_BOARD
+                {"board", "mtv3"},
+#else
+                {"board", "cm5"},
+#endif
                 {"terminal_enabled", gSystemAdmin && gSystemAdmin->terminalEnabled()}}.dump());
 #else
             sendResp(c, "application/json",
-                     R"({"available":false,"terminal_enabled":false})");
+                     R"({"available":false,"board":"host","terminal_enabled":false})");
 #endif
             platform::socketClose(c);
             return;

@@ -95,6 +95,7 @@ private:
     ProcessingManager& manager_;
     Sink sink_;
     std::atomic<bool> running_{false};
+    unsigned processingFailures_ = 0;   // подряд идущие сбои детектора (только поток обработки)
     BoundedQueue<cv::Mat> frameQueue_;
     BoundedQueue<ProcessedItem> processedQueue_;
 };

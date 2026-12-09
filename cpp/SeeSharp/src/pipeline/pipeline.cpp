@@ -1,6 +1,8 @@
 #include "pipeline/pipeline.hpp"
 
 #include <chrono>
+#include <exception>
+#include <iostream>
 
 void Pipeline::start()
 {
@@ -45,7 +47,24 @@ void Pipeline::processingLoop()
 
         ProcessedItem item;
         const auto started = std::chrono::steady_clock::now();
-        auto [result, metadata] = manager_.processFrame(frame);
+        // Исключение детектора (например, CV_Assert на недопустимом параметре) не
+        // должно завершать процесс: кадр проходит без разметки, а веб-интерфейс
+        // остаётся доступен, чтобы исправить параметры.
+        cv::Mat result;
+        std::vector<BlobMetaData> metadata;
+        try
+        {
+            auto processed = manager_.processFrame(frame);
+            result = std::move(processed.first);
+            metadata = std::move(processed.second);
+            processingFailures_ = 0;
+        }
+        catch (const std::exception& error)
+        {
+            if (processingFailures_++ % 100 == 0)
+                std::cerr << "Frame processing failed: " << error.what() << std::endl;
+            result = frame.clone();
+        }
         const auto finished = std::chrono::steady_clock::now();
         item.frameId = ++frameId;
         item.timestampMs = static_cast<uint32_t>(

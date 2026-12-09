@@ -36,6 +36,26 @@ YoloProcessor::YoloProcessor(const YoloParams& params) : params_(params)
         throw std::runtime_error("YoloProcessor: can't load " + params_.modelOnnx);
     // Модель сегментации (YOLO-seg) имеет второй выход — прототипы масок
     outputNames_ = net_.getUnconnectedOutLayersNames();
+
+    // Модель ONNX обычно экспортирована под один размер входа. С другим размером
+    // OpenCV бросает исключение на первом кадре, уже в потоке обработки, поэтому
+    // размер проверяется здесь пробным прогоном: /apply вернёт понятную ошибку,
+    // а прежний детектор продолжит работать.
+    try
+    {
+        const int shape[] = {1, 3, params_.inputHeight, params_.inputWidth};
+        net_.setInput(cv::Mat(4, shape, CV_32F, cv::Scalar(0)));
+        std::vector<cv::Mat> outputs;
+        net_.forward(outputs, outputNames_);
+    }
+    catch (const cv::Exception&)
+    {
+        throw std::runtime_error(
+            "YoloProcessor: model " + params_.modelOnnx + " does not accept input " +
+            std::to_string(params_.inputWidth) + "x" + std::to_string(params_.inputHeight) +
+            "; set input_width/input_height to the size the model was exported with "
+            "(640x640 for the stock yolo11n.onnx) or re-export the model for the new size");
+    }
 }
 
 std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& frame)
@@ -142,18 +162,27 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& fr
         const std::string text = label + " " +
                                  cv::format("%.2f", scores[index]);
         BlobMetaData metadataItem;
-        cv::Scalar color(0, 220, 0);
+        cv::Scalar color(0, 220, 0);         // маска и контур
+        if (maskCount > 0)
+            color = yoloMaskColor(classId);
+        // Цвета класса из class_colors; без записи — цвет по умолчанию
+        cv::Scalar boxColor = color, labelColor = color;
+        if (const ClassColors* custom = findClassColors(params_.classColors, label, classId))
+        {
+            boxColor = custom->box.value_or(color);
+            labelColor = custom->label.value_or(color);
+            color = custom->contour.value_or(color);
+        }
         if (maskCount > 0)
         {
-            color = yoloMaskColor(classId);
             const float* coefficients = output.ptr<float>(rows[index]) + 4 + classCount;
             metadataItem.points = drawYoloMask(prototypeMatrix, prototypes.size[2],
                                                prototypes.size[3], coefficients, box,
                                                geometry, color, result);
         }
-        cv::rectangle(result, box, color, maskCount > 0 ? 1 : 2);
+        cv::rectangle(result, box, boxColor, maskCount > 0 ? 1 : 2);
         cv::putText(result, text, {box.x, std::max(18, box.y)},
-                    cv::FONT_HERSHEY_SIMPLEX, 0.55, color, 2);
+                    cv::FONT_HERSHEY_SIMPLEX, 0.55, labelColor, 2);
         metadataItem.id = classId;
         metadataItem.center = {box.x + box.width * 0.5f,
                                box.y + box.height * 0.5f};

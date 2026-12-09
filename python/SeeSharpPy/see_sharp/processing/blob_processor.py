@@ -66,11 +66,22 @@ class BlobProcessor(FrameProcessor):
         Returns:
             Tuple of (frame with drawn contours, list of blob metadata).
         """
-        detected_one_color_blobs = self._get_one_color_blobs(frame)
+        multicolor_enabled = bool(
+            self._params.enable_multicolor_detection and self._params.multicolor_blob_params
+        )
+        # Single-color blobs are also the components of composite objects, so
+        # they are searched while at least one of the two detections is on.
+        detected_one_color_blobs: dict[int, list[DetectedBlob]] = {}
+        if self._params.enable_one_color_detection or multicolor_enabled:
+            detected_one_color_blobs = self._get_one_color_blobs(frame)
 
         multicolor_blobs: list[DetectedMulticolorBlob] = []
-        if self._params.enable_multicolor_detection and self._params.multicolor_blob_params:
+        if multicolor_enabled:
             multicolor_blobs = self._get_multicolor_blobs(detected_one_color_blobs)
+        # Single-color output is off: the blobs only served as components and
+        # are neither reported nor drawn.
+        if not self._params.enable_one_color_detection:
+            detected_one_color_blobs = {}
 
         metadata = self._get_metadata(detected_one_color_blobs)
 

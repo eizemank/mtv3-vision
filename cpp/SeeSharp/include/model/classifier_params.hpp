@@ -18,6 +18,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include "helper/class_colors.hpp"
+#include "helper/param_check.hpp"
+
 enum class ClassifierRegionMode
 {
     Whole,
@@ -62,6 +65,7 @@ struct ClassifierParams
     std::vector<int> blobPatternIds;                       // пусто = все включённые
     float cropPadding = 0.1f;                              // доля размера рамки с каждой стороны
     int maxRegions = 8;                                    // blob-режим: сколько рамок за кадр
+    ClassColorMap classColors;                             // цвета подписи и рамки по классам
 };
 
 inline void validateClassifierRoi(const std::array<float, 4>& roi)
@@ -88,6 +92,14 @@ inline void from_json(const nlohmann::json& j, ClassifierParams& p)
     if (j.contains("std"))
         j.at("std").get_to(p.standardDeviation);
     p.scoreThreshold = j.value("score_threshold", 0.5f);
+    requireRange("classification.input_size", p.inputSize, 8, 2048);
+    requireRange("classification.resize_size", p.resizeSize, 8, 4096);
+    requireRange("classification.score_threshold", p.scoreThreshold, 0, 1);
+    if (p.mean.size() != 3 || p.standardDeviation.size() != 3)
+        throw std::invalid_argument("classification.mean and std must contain 3 values");
+    for (float value : p.standardDeviation)
+        if (value == 0.0f)
+            throw std::invalid_argument("classification.std values must be non-zero");
     if (j.contains("class_names"))
         j.at("class_names").get_to(p.classNames);
     p.classNamesFile = j.value("class_names_file", "");
@@ -108,6 +120,8 @@ inline void from_json(const nlohmann::json& j, ClassifierParams& p)
     if (p.cropPadding < 0.0f || p.cropPadding > 1.0f)
         throw std::invalid_argument("classification.crop_padding must be within 0..1");
     p.maxRegions = j.value("max_regions", 8);
+    p.classColors = classColorsFromJson(j);
+    requireRange("classification.max_regions", p.maxRegions, 1, 1000);
     if (p.maxRegions < 1 || p.maxRegions > 64)
         throw std::invalid_argument("classification.max_regions must be within 1..64");
     if (p.inputSize < 8 || p.inputSize > 1024)

@@ -5,6 +5,8 @@
 
 #include <nlohmann/json.hpp>
 #include "config/config_keys.hpp"
+#include "helper/draw_color.hpp"
+#include "helper/param_check.hpp"
 #include "model/blob_detection/blob_params.hpp"
 #include "model/circle_params.hpp"
 #include "model/general_params.hpp"
@@ -60,6 +62,12 @@ inline void from_json(const nlohmann::json& j, OneColorBlobParams& p)
     p.minVertices = j.value("min_vertices", 0);
     p.maxVertices = j.value("max_vertices", 0);
     p.polygonApproximation = j.value("polygon_approximation", 0.02);
+    requireRange("blob_detection.one_color_patterns.polygon_approximation",
+                 p.polygonApproximation, 0, 1);
+    requireRange("blob_detection.one_color_patterns.min_area", p.minArea, 0, 1.0e12);
+    requireRange("blob_detection.one_color_patterns.max_area", p.maxArea, 0, 1.0e12);
+    p.drawColor = drawColorFromJson(j, p.drawColor);
+    p.contourColor = drawColorFromJson(j, p.contourColor, CONTOUR_COLOR_KEY);
 
     p.colorModel = blob_color::parse(j.value("color_model", std::string("YCrCb")));
     const auto& lower = j.at("lower_range");
@@ -119,6 +127,7 @@ inline void from_json(const nlohmann::json& j, LineParams& p)
     p.roiWidth = j.value("roi_width", 1.0);
     p.roiHeight = j.value("roi_height", 1.0);
     p.maxLines = j.value("max_lines", 100);
+    p.drawColor = drawColorFromJson(j, p.drawColor);
 
     // cv::Canny / cv::HoughLinesP проверяют аргументы через CV_Assert и
     // бросают исключение из потока обработки кадров -> падение процесса.
@@ -127,12 +136,19 @@ inline void from_json(const nlohmann::json& j, LineParams& p)
     if (p.apertureSize != 3 && p.apertureSize != 5 && p.apertureSize != 7)
         throw std::invalid_argument(
             "line_detection.canny_aperture_size must be 3, 5 or 7");
-    if (!(p.rho > 0.0) || !(p.theta > 0.0))
-        throw std::invalid_argument(
-            "line_detection.hough_rho and hough_theta must be positive");
-    if (p.threshold < 1)
-        throw std::invalid_argument(
-            "line_detection.hough_threshold must be at least 1");
+    // Накопитель Хафа имеет размер (pi/theta) x (2*(ширина+высота)/rho): слишком
+    // крупный шаг даёт пустой накопитель и выход за границы памяти, слишком
+    // мелкий — гигабайты памяти.
+    requireRange("line_detection.hough_rho", p.rho, 0.5, 100.0);
+    requireRange("line_detection.hough_theta", p.theta, 0.001, 1.5708);
+    requireRange("line_detection.hough_threshold", p.threshold, 1, 1000000);
+    requireRange("line_detection.canny_threshold1", p.cannyThreshold1, 0, 100000);
+    requireRange("line_detection.canny_threshold2", p.cannyThreshold2, 0, 100000);
+    requireRange("line_detection.hough_min_line_length", p.minLineLength, 0, 100000);
+    requireRange("line_detection.hough_max_line_gap", p.maxLineGap, 0, 100000);
+    requireRange("line_detection.min_angle", p.minAngle, -180, 180);
+    requireRange("line_detection.max_angle", p.maxAngle, -180, 180);
+    requireRange("line_detection.max_lines", p.maxLines, 0, 10000);
     if (p.roiWidth <= 0.0 || p.roiHeight <= 0.0 || p.roiX < 0.0 || p.roiY < 0.0 ||
         p.roiX >= 1.0 || p.roiY >= 1.0 || p.roiWidth > 1.0 || p.roiHeight > 1.0)
         throw std::invalid_argument(
@@ -146,6 +162,14 @@ inline void from_json(const nlohmann::json& j, CircleParams& p)
     j.at(ConfigKeys::MIN_RADIUS).get_to(p.minRadius);
     j.at(ConfigKeys::MAX_RADIUS).get_to(p.maxRadius);
     j.at(ConfigKeys::DISTANCE).get_to(p.distance);
+    p.drawColor = drawColorFromJson(j, p.drawColor);
+
+    // cv::HoughCircles требует положительные пороги и расстояние (CV_Assert)
+    requireRange("circle_detection.hough_param1", p.houghParam1, 1, 100000);
+    requireRange("circle_detection.hough_param2", p.houghParam2, 1, 100000);
+    requireRange("circle_detection.distance", p.distance, 1, 100000);
+    requireRange("circle_detection.min_radius", p.minRadius, 0, 100000);
+    requireRange("circle_detection.max_radius", p.maxRadius, 0, 100000);
 }
 
 inline void from_json(const nlohmann::json& j, GeneralParams& p)
@@ -163,6 +187,11 @@ inline void from_json(const nlohmann::json& j, GeneralParams& p)
     p.whiteBalanceBlue = whiteBalance[0];
     p.whiteBalanceGreen = whiteBalance[1];
     p.whiteBalanceRed = whiteBalance[2];
+    requireRange("general_params.exposure_ev", p.exposureEv, -10, 10);
+    requireRange("general_params.contrast", p.contrast, 0, 100);
+    requireRange("general_params.brightness", p.brightness, -255, 255);
+    for (double gain : whiteBalance)
+        requireRange("general_params.white_balance_bgr", gain, 0, 100);
     if (p.cameraRotation != 0 && p.cameraRotation != 90 &&
         p.cameraRotation != 180 && p.cameraRotation != 270)
         throw std::invalid_argument(

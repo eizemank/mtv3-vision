@@ -4,6 +4,9 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+#include <opencv2/core.hpp>
+
+#include "helper/draw_color.hpp"
 
 struct ArucoParams
 {
@@ -12,6 +15,7 @@ struct ArucoParams
     double minArea = 0.0;
     double maxArea = 1.0e12;
     std::vector<int> allowedIds;
+    cv::Scalar drawColor{0, 255, 0};  // BGR, цвет рамки маркера на кадре результата
 };
 
 inline void from_json(const nlohmann::json& json, ArucoParams& params)
@@ -21,4 +25,5 @@ inline void from_json(const nlohmann::json& json, ArucoParams& params)
     params.minArea = json.value("min_area", 0.0);
     params.maxArea = json.value("max_area", 1.0e12);
     params.allowedIds = json.value("allowed_ids", std::vector<int>{});
+    params.drawColor = drawColorFromJson(json, params.drawColor);
 }

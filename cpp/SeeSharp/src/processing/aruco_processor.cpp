@@ -48,7 +48,8 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> ArucoProcessor::process(cv::Mat& f
 
     // Визуализация + метаданные (как в python-версии)
     if (!markerIds.empty()) {
-        cv::aruco::drawDetectedMarkers(resultFrame, markerCorners, markerIds);
+        cv::aruco::drawDetectedMarkers(resultFrame, markerCorners, markerIds,
+                                       params_.drawColor);
 
         for (size_t i = 0; i < markerIds.size(); ++i) {
             if (!params_.allowedIds.empty() &&

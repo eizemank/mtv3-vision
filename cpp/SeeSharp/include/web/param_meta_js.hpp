@@ -5,12 +5,12 @@
 // (извлекает блок PARAMJS и гоняет в node:vm).
 R"PARAMJS(
 // Подписи секций classification и training.
-Object.assign(labels,{region_mode:'Classification region: whole | roi | blob',roi:'ROI [x, y, w, h], frame fractions',blob_pattern_ids:'Blob pattern IDs for regions (empty = all)',crop_padding:'Region padding, fraction of box size',max_regions:'Maximum classified regions per frame',score_threshold:'Score threshold, 0–1',input_size:'Neural network input size, px',model_rknn:'RKNN model path (MTV3)',resize_size:'Resize before center crop, px',center_crop:'Center crop instead of stretch',swap_rb:'Swap R and B channels',
+Object.assign(labels,{region_mode:'Classification region: whole | roi | blob',roi:'ROI [x, y, w, h], frame fractions',blob_pattern_ids:'Blob pattern IDs for regions (empty = all)',crop_padding:'Region padding, fraction of box size',max_regions:'Maximum classified regions per frame',score_threshold:'Score threshold, 0–1',input_size:'Neural network input size, px',model_rknn:'RKNN model path (MTV3)',resize_size:'Resize before center crop, px',center_crop:'Center crop instead of stretch',swap_rb:'Swap R and B channels',draw_color:'Detection color',contour_color:'Contour color',mean:'Normalization mean per channel',std:'Normalization standard deviation per channel',
   datasets_root:'Training projects directory',python:'Python interpreter for training',trainer_script:'Training script',server_url:'Training server URL'});
 Object.assign(hints,{region_mode:'whole classifies the entire frame, roi a fixed rectangle, blob every box found by the single-color blob detector.',roi:'Normalized rectangle used by the roi region mode.',blob_pattern_ids:'Only these single-color blob pattern IDs supply regions; an empty list uses all enabled patterns.',crop_padding:'Extra margin added around each blob box before classification; keep it equal to the value used during training.',max_regions:'Largest regions are classified first; the rest are skipped to bound inference time.',
   datasets_root:'Where training projects (frames, labels, versions, runs) are stored, relative to config.json. Read at startup.',python:'Interpreter with Ultralytics used for training on the device.',trainer_script:'Path to train_dataset.py, relative to config.json.',server_url:'Address of train_server.py offered by default in the training page.'});
 Object.assign(ruLabels,{classification:'Классификация',training:'Обучение',region_mode:'Область классификации: whole | roi | blob',roi:'ROI [x, y, w, h], доли кадра',blob_pattern_ids:'ID шаблонов blob для областей (пусто = все)',crop_padding:'Отступ вокруг области, доля размера',max_regions:'Максимум областей за кадр',score_threshold:'Порог уверенности, 0–1',input_size:'Размер входа сети, пикс',model_onnx:'Путь к модели ONNX',model_rknn:'Путь к модели RKNN (MTV3)',class_names:'Имена классов',class_names_file:'Файл имён классов',
-  datasets_root:'Каталог проектов обучения',python:'Интерпретатор Python для обучения',trainer_script:'Скрипт обучения',server_url:'Адрес сервера обучения',jpeg_quality:'Качество JPEG'});
+  datasets_root:'Каталог проектов обучения',python:'Интерпретатор Python для обучения',trainer_script:'Скрипт обучения',server_url:'Адрес сервера обучения',jpeg_quality:'Качество JPEG',draw_color:'Цвет детекции',contour_color:'Цвет контура',mean:'Среднее нормализации по каналам',std:'Стандартное отклонение нормализации по каналам'});
 // Английские подсказки для ключей, у которых их не было.
 Object.assign(hints,{
   color_model:'Color model in which the bounds are defined and evaluated: HSL, HSV, RGB, CMYK, HSLuv or YCbCr.',
@@ -28,7 +28,13 @@ Object.assign(hints,{
   system_admin:'Access to system administration endpoints of the web interface.',
   udp_metadata:'Detection metadata sent as UDP datagrams.',udp_video:'MJPEG video sent as UDP datagrams.',usb_stream:'Metadata and video over the USB gadget serial port.',uart_dxl:'Dynamixel-compatible (DXL) UART protocol.',
   score_threshold:'Minimum classifier confidence; weaker predictions are reported as no result.',input_size:'Side of the square classifier input in pixels; comes from the trained model.',
-  resize_size:'Shorter side after resizing and before the center crop.',center_crop:'Crop the center square instead of stretching the region to the input size.',swap_rb:'Swap the red and blue channels before inference.'
+  resize_size:'Shorter side after resizing and before the center crop.',center_crop:'Crop the center square instead of stretching the region to the input size.',swap_rb:'Swap the red and blue channels before inference.',
+  input_width:'Neural network input width in pixels; the frame is letterboxed to it. Must match the size the model was exported with (640 for the stock yolo11n.onnx): to change it, re-export the model.',
+  input_height:'Neural network input height in pixels. Must match the size the model was exported with (640 for the stock yolo11n.onnx).',
+  draw_color:'Color used to draw detections on the result image: lines, circle outlines, ArUco marker borders, or the box and label of the blobs of this color pattern. Does not affect detection or metadata.',
+  contour_color:'Color of the outline drawn around the blobs of this color pattern on the result image. Does not affect detection or metadata.',
+  mean:'Three values, one per input channel, subtracted from the pixel after scaling to 0–1: (pixel/255 − mean) / std. Must match the normalization used during training; 0, 0, 0 means no shift. Not used with the RKNN model on MTV3.',
+  std:'Three non-zero values, one per input channel, by which the pixel is divided after subtracting the mean: (pixel/255 − mean) / std. Must match the normalization used during training; 1, 1, 1 means no scaling. Not used with the RKNN model on MTV3.'
 });
 
 // Русские подсказки: что это за параметр, на что влияет и как его менять.
@@ -83,7 +89,7 @@ const ruHints={
   model_rknn:'Путь к модели RKNN для MTV3 (NPU RV1126); на CM5 и хосте не используется.',
   class_names_file:'Текстовый файл с названиями классов, по одному в строке, в порядке выходов модели.',
   class_names:'Список названий классов прямо в конфиге; используется, если внешний файл не задан.',
-  input_width:'Ширина входа нейросети в пикселях; кадр масштабируется с сохранением пропорций (letterbox).',input_height:'Высота входа нейросети в пикселях.',
+  input_width:'Ширина входа нейросети в пикселях; кадр масштабируется с сохранением пропорций (letterbox). Должна совпадать с размером, под который экспортирована модель (640 для стандартной yolo11n.onnx): чтобы изменить размер, модель нужно экспортировать заново.',input_height:'Высота входа нейросети в пикселях. Должна совпадать с размером, под который экспортирована модель (640 для стандартной yolo11n.onnx).',
   confidence_threshold:'Минимальная уверенность класса (0…1), ниже которой объект отбрасывается до подавления дублей. Меняйте шагами по 0,05: больше — меньше ложных, меньше — меньше пропусков.',
   nms_threshold:'Порог IoU (пересечение/объединение, 0…1) для подавления пересекающихся рамок одного объекта. Уменьшите при дублирующихся рамках.',
   max_objects:'Максимальное число объектов, выводимых за кадр.',
@@ -129,7 +135,66 @@ const ruHints={
   datasets_root:'Каталог проектов обучения (кадры, разметка, версии, запуски) относительно config.json. Читается при запуске.',python:'Интерпретатор с Ultralytics для обучения на устройстве.',
   trainer_script:'Путь к train_dataset.py относительно config.json.',server_url:'Адрес train_server.py, подставляемый в форму страницы обучения.',
   score_threshold:'Минимальная уверенность классификатора; слабые предсказания выводятся как «нет результата».',input_size:'Сторона квадратного входа классификатора в пикселях; берётся из обученной модели.',
-  resize_size:'Короткая сторона после масштабирования и до центральной обрезки.',center_crop:'Вырезать центральный квадрат вместо растяжения области до размера входа.',swap_rb:'Поменять местами красный и синий каналы перед инференсом.'
+  resize_size:'Короткая сторона после масштабирования и до центральной обрезки.',center_crop:'Вырезать центральный квадрат вместо растяжения области до размера входа.',swap_rb:'Поменять местами красный и синий каналы перед инференсом.',
+  draw_color:'Цвет, которым найденное рисуется на изображении «Результат детекции»: линии, окружности, рамки ArUco-маркеров либо рамка и подпись областей этого цветового шаблона. На распознавание и метаданные не влияет.',
+  contour_color:'Цвет контура, которым обводятся области этого цветового шаблона на изображении «Результат детекции». На распознавание и метаданные не влияет.',
+  mean:'Три значения, по одному на канал входа: вычитаются из пикселя после приведения к диапазону 0–1: (пиксель/255 − среднее) / отклонение. Должны совпадать с нормализацией при обучении; 0, 0, 0 — без сдвига. С моделью RKNN на MTV3 не используется.',
+  std:'Три ненулевых значения, по одному на канал входа: на них делится пиксель после вычитания среднего: (пиксель/255 − среднее) / отклонение. Должны совпадать с нормализацией при обучении; 1, 1, 1 — без масштабирования. С моделью RKNN на MTV3 не используется.'
+};
+
+// Как вернуть стандартную модель после развёртывания своей: дополнение к
+// подсказке параметра, своё для каждой секции (ключи model_onnx и др. общие
+// для object_detection и classification). Значения — из common/config и
+// скриптов download_yolo11n.sh / download_classifier.sh.
+const stockHints={
+ ru:{
+  object_detection:{
+   model_onnx:'Стандартная модель: yolo11n.onnx. Чтобы вернуть её после своей обученной модели, задайте: путь к модели ONNX — yolo11n.onnx; путь к модели RKNN (MTV3) — /opt/seesharp/yolo11n.rknn; файл имён классов — coco.names (на MTV3 — /opt/seesharp/coco.names); имена классов — пусто; ширина и высота входа — 640; число атрибутов выхода — 84; расположение выхода — channels_first; objectness — выключено; mask_coefficients — 0. Затем «Применить» и «Сохранить».',
+   model_rknn:'Стандартное значение: /opt/seesharp/yolo11n.rknn (в хостовой сборке — yolo11n.rknn, не используется). Остальные стандартные параметры — в подсказке «Путь к модели ONNX».',
+   class_names_file:'Стандартное значение: coco.names (на MTV3 — /opt/seesharp/coco.names), 80 классов COCO. Список «Имена классов» при этом должен быть пустым.',
+   class_names:'Стандартное значение: пусто — имена берутся из файла coco.names.',
+   input_width:'Стандартное значение для yolo11n: 640.',input_height:'Стандартное значение для yolo11n: 640.',
+   output_attributes:'Стандартное значение для yolo11n: 84 (4 координаты + 80 классов COCO).',
+   output_layout:'Стандартное значение: channels_first.',output_has_objectness:'Стандартное значение: выключено.'},
+  classification:{
+   model_onnx:'Стандартная модель: models/imagenet_squeezenet1.1.onnx (SqueezeNet 1.1, ImageNet). Чтобы вернуть её после своей обученной модели, задайте: путь к модели ONNX — models/imagenet_squeezenet1.1.onnx; путь к модели RKNN (MTV3) — /opt/seesharp/imagenet_squeezenet1.1.rknn; файл имён классов — models/imagenet.names (на MTV3 — /opt/seesharp/imagenet.names); имена классов — пусто; размер входа — 224; размер до обрезки — 256; центральная обрезка — включена; поменять R и B — включено; mean — 0.485, 0.456, 0.406; std — 0.229, 0.224, 0.225. Затем «Применить» и «Сохранить».',
+   model_rknn:'Стандартное значение: /opt/seesharp/imagenet_squeezenet1.1.rknn. Остальные стандартные параметры — в подсказке «Путь к модели ONNX».',
+   class_names_file:'Стандартное значение: models/imagenet.names (на MTV3 — /opt/seesharp/imagenet.names). Список «Имена классов» при этом должен быть пустым.',
+   class_names:'Стандартное значение: пусто — имена берутся из файла.',
+   input_size:'Стандартное значение для SqueezeNet: 224.',resize_size:'Стандартное значение для SqueezeNet: 256.',center_crop:'Стандартное значение для SqueezeNet: включено.',
+   mean:'Стандартное значение для SqueezeNet: 0.485, 0.456, 0.406.',std:'Стандартное значение для SqueezeNet: 0.229, 0.224, 0.225.'}},
+ en:{
+  object_detection:{
+   model_onnx:'Stock model: yolo11n.onnx. To restore it after your own trained model, set: ONNX model path — yolo11n.onnx; RKNN model path (MTV3) — /opt/seesharp/yolo11n.rknn; class names file — coco.names (on MTV3 — /opt/seesharp/coco.names); class names — empty; input width and height — 640; output attributes — 84; output layout — channels_first; objectness — off; mask_coefficients — 0. Then press Apply and Save.',
+   model_rknn:'Stock value: /opt/seesharp/yolo11n.rknn (yolo11n.rknn in the host build, unused). The other stock parameters are listed in the hint of the ONNX model path.',
+   class_names_file:'Stock value: coco.names (on MTV3 — /opt/seesharp/coco.names), 80 COCO classes. The class names list must be empty then.',
+   class_names:'Stock value: empty — names come from coco.names.',
+   input_width:'Stock value for yolo11n: 640.',input_height:'Stock value for yolo11n: 640.',
+   output_attributes:'Stock value for yolo11n: 84 (4 box coordinates + 80 COCO classes).',
+   output_layout:'Stock value: channels_first.',output_has_objectness:'Stock value: off.'},
+  classification:{
+   model_onnx:'Stock model: models/imagenet_squeezenet1.1.onnx (SqueezeNet 1.1, ImageNet). To restore it after your own trained model, set: ONNX model path — models/imagenet_squeezenet1.1.onnx; RKNN model path (MTV3) — /opt/seesharp/imagenet_squeezenet1.1.rknn; class names file — models/imagenet.names (on MTV3 — /opt/seesharp/imagenet.names); class names — empty; input size — 224; resize before crop — 256; center crop — on; swap R and B — on; mean — 0.485, 0.456, 0.406; std — 0.229, 0.224, 0.225. Then press Apply and Save.',
+   model_rknn:'Stock value: /opt/seesharp/imagenet_squeezenet1.1.rknn. The other stock parameters are listed in the hint of the ONNX model path.',
+   class_names_file:'Stock value: models/imagenet.names (on MTV3 — /opt/seesharp/imagenet.names). The class names list must be empty then.',
+   class_names:'Stock value: empty — names come from the file.',
+   input_size:'Stock value for SqueezeNet: 224.',resize_size:'Stock value for SqueezeNet: 256.',center_crop:'Stock value for SqueezeNet: on.',
+   mean:'Stock value for SqueezeNet: 0.485, 0.456, 0.406.',std:'Stock value for SqueezeNet: 0.229, 0.224, 0.225.'}}
+};
+
+// Параметры стандартных моделей для кнопки «Вернуть стандартную модель» (те же
+// значения, что описаны в stockHints). На MTV3 модели и файлы имён лежат в
+// /opt/seesharp, на хосте и CM5 — рядом с config.json; путь к RKNN вне MTV3 не
+// используется и не меняется.
+const stockModels={
+  object_detection:board=>Object.assign({
+    model_onnx:'yolo11n.onnx',class_names_file:board==='mtv3'?'/opt/seesharp/coco.names':'coco.names',class_names:[],
+    input_width:640,input_height:640,output_layout:'channels_first',output_attributes:84,output_has_objectness:false,mask_coefficients:0},
+    board==='mtv3'?{model_rknn:'/opt/seesharp/yolo11n.rknn'}:{}),
+  classification:board=>Object.assign({
+    model_onnx:board==='mtv3'?'imagenet_squeezenet1.1.onnx':'models/imagenet_squeezenet1.1.onnx',
+    class_names_file:board==='mtv3'?'/opt/seesharp/imagenet.names':'models/imagenet.names',class_names:[],
+    input_size:224,resize_size:256,center_crop:true,swap_rb:true,mean:[0.485,0.456,0.406],std:[0.229,0.224,0.225]},
+    board==='mtv3'?{model_rknn:'/opt/seesharp/imagenet_squeezenet1.1.rknn'}:{})
 };
 
 // Поля с фиксированным набором значений: вместо свободного ввода — список.
@@ -151,14 +216,14 @@ const paramSteps={
   min_circularity:[0.01,0,1],max_circularity:[0.01,0,1],min_inertia:[0.01,0,1],max_inertia:[0.01,0,1],min_convexity:[0.01,0,1],max_convexity:[0.01,0,1],
   polygon_approximation:[0.001,0,1],crop_padding:[0.01,0,1],
   roi_x:[0.01,0,1],roi_y:[0.01,0,1],roi_width:[0.01,0,1],roi_height:[0.01,0,1],
-  canny_threshold1:[1,0],canny_threshold2:[1,0],hough_rho:[0.1,0.1],hough_theta:[0.0001,0.0001],hough_threshold:[1,1],hough_min_line_length:[1,0],hough_max_line_gap:[1,0],
-  min_angle:[1,-180,180],max_angle:[1,-180,180],max_lines:[1,1],
-  min_radius:[1,0],max_radius:[1,0],hough_param1:[1,1],hough_param2:[1,1],distance:[1,1],
+  canny_threshold1:[1,0,100000],canny_threshold2:[1,0,100000],hough_rho:[0.1,0.5,100],hough_theta:[0.0001,0.001,1.5708],hough_threshold:[1,1],hough_min_line_length:[1,0,100000],hough_max_line_gap:[1,0,100000],
+  min_angle:[1,-180,180],max_angle:[1,-180,180],max_lines:[1,0,10000],
+  min_radius:[1,0,100000],max_radius:[1,0,100000],hough_param1:[1,1,100000],hough_param2:[1,1,100000],distance:[1,1,100000],
   min_area:[1,0],max_area:[1,0],min_width:[1,0],min_height:[1,0],min_vertices:[1,0],max_vertices:[1,0],
-  marker_length:[0.001,0],exposure_ev:[0.1,-5,5],contrast:[0.05,0],brightness:[1,-255,255],
-  weight:[1,0,255],max_composite_objects:[1,1,5],max_objects:[1,1],max_regions:[1,1],
+  marker_length:[0.001,0],exposure_ev:[0.1,-10,10],contrast:[0.05,0,100],brightness:[1,-255,255],
+  weight:[1,0,255],max_composite_objects:[1,1,5],max_objects:[1,0,10000],max_regions:[1,1,1000],
   jpeg_quality:[1,1,100],max_fps:[1,1],max_width:[1,1],packet_size:[1,1],port:[1,1,65535],baud:[1,1],push_interval_ms:[1,1],
-  input_width:[1,1],input_height:[1,1],input_size:[1,1],epochs:[1,1],image_size:[1,1],
+  input_width:[1,32,4096],input_height:[1,32,4096],input_size:[1,8,2048],resize_size:[1,8,4096],epochs:[1,1],image_size:[1,1],
   // критерии связанных объектов: min/max/goal зависят от родителя (см. fieldMeta)
 };
 const parentSteps={circularity:[0.01,0,1],inertia:[0.01,0,1],convexity:[0.01,0,1],angle:[1,-180,180],angle_absolute:[1,-180,180],angle_relative:[1,-180,180],length_absolute:[1,0],length_relative:[0.01,0]};

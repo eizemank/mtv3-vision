@@ -32,7 +32,7 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> CircleProcessor::process(cv::Mat& 
     {
         cv::Point center(cvRound(circle[0]), cvRound(circle[1]));
         int radius = cvRound(circle[2]);
-        cv::circle(resultFrame, center, radius, cv::Scalar(0, 255, 0), 2);
+        cv::circle(resultFrame, center, radius, circleParams_.drawColor, 2);
         cv::circle(resultFrame, center, 2, cv::Scalar(0, 0, 255), 3);
 
         BlobMetaData meta;
