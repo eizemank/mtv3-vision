@@ -39,6 +39,8 @@ models/
 # --- Образы/дистрибутивы ---
 *.img
 *.img.xz
+# копия rockdev/ из SDK для прошивки с хоста (mtv3-export-img)
+/firmware/
 *.exe
 
 # --- IDE / OS ---

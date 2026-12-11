@@ -64,7 +64,32 @@ mtv3-build-all() {
         mtv3-cmake && mtv3-daemon && sdk rootfs && sdk firmware && sdk updateimg
 }
 
-# Конвертация ONNX -> RKNN (RKNN Toolkit 1.6.1 есть только в образе с тегом rknn).
+# Копия rockdev/ из SDK (docker volume) на хост — для прошивки с хоста, в первую очередь
+# RKDevTool на Windows: и упакованный update.img, и образы разделов с MiniLoaderAll.bin
+# и parameter.txt. Симлинки rockdev/ разворачиваются в файлы. По умолчанию в firmware/
+# этого репозитория: он смонтирован с хоста, каталог в .gitignore.
+#   mtv3-export-img [каталог]
+mtv3-export-img() {
+    local src="$RV1126_SDK/rockdev" dst="${1:-$MTV3_REPO/firmware}" f rc=0
+    if [ -z "$(ls -A "$src" 2>/dev/null)" ]; then
+        echo "mtv3-export-img: $src is empty; run: sdk firmware && sdk updateimg" >&2
+        return 1
+    fi
+    [ -s "$src/update.img" ] ||
+        echo "mtv3-export-img: no update.img (sdk updateimg not run), copying partition images only" >&2
+    mkdir -p "$dst" || return 1
+    for f in "$src"/*; do
+        if [ ! -e "$f" ]; then
+            echo "mtv3-export-img: skipped ${f##*/}: dangling symlink (image not built)" >&2
+            continue
+        fi
+        cp -rLf "$f" "$dst/" || rc=1
+    done
+    ls -lh "$dst"
+    return $rc
+}
+
+# Конвертация ONNX -> RKNN(RKNN Toolkit 1.6.1 есть только в образе с тегом rknn).
 #   mtv3-rknn-yolo model.onnx dataset.txt [--size 640] [--output model.rknn]
 #   mtv3-rknn-cls  model.onnx [dataset.txt] [--size 64] [--output model.rknn]
 _mtv3_rknn() {

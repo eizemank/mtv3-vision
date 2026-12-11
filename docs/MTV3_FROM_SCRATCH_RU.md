@@ -187,12 +187,16 @@ sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc mtv3-build-all
 `mtv3-fetch-deps`, `sdk mtv3-rv1126.mk`, `sdk uboot`, `sdk kernel`, `sdk rootfs`,
 `mtv3-cmake`, `mtv3-daemon`, снова `sdk rootfs`, `sdk firmware`, `sdk updateimg`.
 
-## 10. Прошивка через rkdeveloptool
+## 10. Прошивка
 
 Перевести модуль в MaskROM или Loader: удерживать кнопку RECOVERY при подаче питания,
 либо из уже работающей системы `reboot loader` (консоль или `adb shell reboot loader`).
-Подключить USB OTG к компьютеру. На Linux-хосте контейнер получает устройство флагом
-`MTV3_USB=1`; в WSL2 устройство сначала пробрасывается `usbipd attach`.
+Подключить USB OTG к компьютеру. На Linux-хосте прошивка идёт из контейнера (10.1), на
+Windows-хосте — с хоста через `RKDevTool` (10.2).
+
+### 10.1. Linux-хост: rkdeveloptool
+
+Контейнер получает устройство флагом `MTV3_USB=1`.
 
 ```sh
 MTV3_USB=1 sh board/mtv3-rv1126/docker/run-sdk.sh
@@ -214,11 +218,41 @@ rkdeveloptool rd                                    # перезагрузка
 MaskROM. Альтернативы: `cd $RV1126_SDK && ./rkflash.sh` (все разделы через `upgrade_tool`
 из SDK), `./rkflash.sh boot` для одного раздела, либо `update.img` целиком:
 `tools/linux/Linux_Upgrade_Tool/Linux_Upgrade_Tool/upgrade_tool uf rockdev/update.img`.
-На Windows без проброса USB используется `RKDevTool` из `tools/windows` с `update.img`.
 
 Если `rkdeveloptool ld` ничего не показывает: проверьте режим модуля, кабель на разъёме
-OTG и что `lsusb` на хосте видит `2207:110c`; в Docker Desktop без `usbipd` USB
-недоступен.
+OTG и что `lsusb` на хосте видит `2207:110c`.
+
+### 10.2. Windows-хост: RKDevTool
+
+В Docker Desktop на Windows контейнер не видит USB без проброса через `usbipd`, а для
+Rockusb-устройства этот проброс ненадёжен: устройство удерживает Windows-драйвер
+Rockusb (`usbipd attach` отвечает `Device in error state`, нужен `usbipd bind --force`
+от администратора), при смене режима MaskROM/Loader модуль переподключается и проброс
+теряется. Поэтому образ копируется из контейнера на хост и записывается `RKDevTool`.
+
+1. Скопировать каталог `rockdev/` на хост: упакованный `update.img` и образы разделов
+   с `MiniLoaderAll.bin` и `parameter.txt`. Репозиторий смонтирован в контейнер с хоста,
+   поэтому файлы появятся в `firmware/` рабочей копии (каталог в `.gitignore`); симлинки
+   `rockdev/` разворачиваются в обычные файлы:
+
+   ```sh
+   sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc mtv3-export-img
+   # в интерактивном shell контейнера: mtv3-export-img [каталог]
+   ```
+
+   Без helper-функции: `cp -rL $RV1126_SDK/rockdev/. /work/mtv3-vision/firmware/`.
+   `RKDevTool` и драйвер лежат в SDK в `tools/windows/`, на хост они копируются один раз:
+   `cp -r $RV1126_SDK/tools/windows /work/mtv3-vision/firmware/`.
+
+2. Один раз установить драйвер Rockusb (`DriverAssitant`, `DriverInstall.exe`). Если
+   устройство раньше привязывалось к `usbipd`: `usbipd unbind --busid <BUSID>`.
+
+3. Запустить `RKDevTool.exe` и перевести модуль в Loader или MaskROM: внизу окна должно
+   появиться `Found One LOADER Device` (или `MASKROM`).
+
+4. Вкладка **Upgrade Firmware** → **Firmware** → выбрать `firmware\update.img` →
+   **Upgrade**. По окончании модуль перезагружается сам. Отдельные разделы записываются
+   на вкладке **Download Image** образами из того же каталога.
 
 ## 11. Первая загрузка
 
@@ -341,5 +375,5 @@ cd /work/mtv3-bsp && git add -A && git commit -m "..."
 | `mtv3.usb.log`: `ttyGS0 was not created` | в ядре нет `CONFIG_USB_CONFIGFS_ACM`; в `rv1126_mtv3_defconfig` из `mtv3-bsp` он включён |
 | `/oem` пуст | fstab без `/dev/mmcblk0p7`: rootfs собран не через `build.sh` (переменные `RK_OEM_NODE` читает rkscript из окружения) |
 | `adb connect` отказ | `adbd` не запущен, `S50usbdevice restart` на модуле |
-| `rkdeveloptool ld` пусто | модуль не в MaskROM/Loader, кабель не в OTG, USB не проброшен в контейнер |
+| `rkdeveloptool ld` пусто | модуль не в MaskROM/Loader, кабель не в OTG, USB не проброшен в контейнер; на Windows-хосте прошивать `RKDevTool` (шаг 10.2) |
 | Веб-интерфейс не открывается, `ping` есть | `mainCV` не запущен: `tail /tmp/mtv3.app.log`, нет `config.json` или модели |

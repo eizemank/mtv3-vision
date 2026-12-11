@@ -8,7 +8,8 @@
 #                                          (заполняется import-sdk.sh).
 # Overlay/patches платы: MTV3_BSP=/abs/path/mtv3-bsp — монтируется в /work/mtv3-bsp.
 #   Без переменной берётся каталог mtv3-bsp или mtv3-bsp-clean рядом с mtv3-vision.
-# Прошивка по USB: MTV3_USB=1 (пробрасывает /dev/bus/usb; Linux-хост или WSL+usbipd).
+# Прошивка по USB: MTV3_USB=1 (пробрасывает /dev/bus/usb; Linux-хост). На Windows:
+#   bash -lc mtv3-export-img и RKDevTool на хосте, см. docs/MTV3_SDK_BUILD_RU.md, 7.2.
 # Образ: MTV3_SDK_IMAGE (по умолчанию mtv3-rv1126-sdk), тег MTV3_SDK_TAG (latest|rknn).
 #   Без переменной берётся rknn, если он собран (в нём есть всё из latest), иначе latest.
 # Доп. опции docker run: MTV3_DOCKER_ARGS="-p 8081:8081".
@@ -75,7 +76,7 @@ if [ "${MTV3_USB:-0}" = 1 ]; then
     if [ -d /dev/bus/usb ]; then
         USB_OPT="--privileged --volume=/dev/bus/usb:/dev/bus/usb"
     else
-        echo "MTV3_USB=1 but /dev/bus/usb is absent on this host (Docker Desktop? use usbipd)" >&2
+        echo "MTV3_USB=1 but /dev/bus/usb is absent on this host (on Windows flash with RKDevTool: bash -lc mtv3-export-img)" >&2
     fi
 fi
 

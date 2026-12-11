@@ -287,8 +287,11 @@ mtv3-bsp apply                             # тег mtv3-base встанет н�
 ## 7. Прошивка
 
 Модуль переводится в MaskROM или Loader (кнопка RECOVERY при подаче
-питания, либо `reboot loader` из консоли). На Linux-хосте и в WSL2 с
-`usbipd` устройство пробрасывается в контейнер флагом `MTV3_USB=1`:
+питания, либо `reboot loader` из консоли).
+
+### 7.1. Linux-хост
+
+На Linux-хосте устройство пробрасывается в контейнер флагом `MTV3_USB=1`:
 
 ```sh
 MTV3_USB=1 sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc '
@@ -301,9 +304,44 @@ MTV3_USB=1 sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc '
 #   rkdeveloptool db rockdev/MiniLoaderAll.bin && rkdeveloptool wlx boot rockdev/boot.img && rkdeveloptool rd
 ```
 
-На Windows без WSL-проброса USB удобнее `tools/windows/RKDevTool` с
-`rockdev/update.img`; `rv1126.cfg` для OpenOCD в `~/rockdev_mtv3` относится
-к JTAG-отладке и к прошивке не требуется.
+### 7.2. Windows-хост: RKDevTool
+
+На Windows (Docker Desktop, WSL2) прошивать из контейнера не стоит. Проброс
+Rockusb-устройства через `usbipd` ненадёжен: устройство удерживает Windows-драйвер
+Rockusb, и `usbipd attach` завершается ошибкой `Device in error state` (помогает
+только `usbipd bind --force` от администратора), при смене режима MaskROM/Loader
+модуль переподключается и проброс теряется, а VPN с kill switch блокирует порт 3240
+в NAT-режиме WSL. UART-адаптер через `usbipd` при этом работает нормально. Поэтому
+образ копируется на хост и записывается штатным `RKDevTool`.
+
+1. Скопировать каталог `rockdev/` из docker volume на хост: упакованный `update.img`
+   и образы разделов с `MiniLoaderAll.bin` и `parameter.txt`. Репозиторий смонтирован
+   в контейнер, поэтому файлы появляются в `firmware/` рабочей копии (каталог в
+   `.gitignore`); симлинки `rockdev/` разворачиваются в обычные файлы:
+
+   ```sh
+   sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc mtv3-export-img
+   # в интерактивном shell контейнера: mtv3-export-img [каталог]
+   ```
+
+   Без helper-функции то же самое:
+   `cp -rL $RV1126_SDK/rockdev/. /work/mtv3-vision/firmware/`.
+   `RKDevTool` и драйвер лежат в SDK в `tools/windows/`; их так же можно скопировать
+   на хост один раз: `cp -r $RV1126_SDK/tools/windows /work/mtv3-vision/firmware/`.
+
+2. Один раз установить драйвер Rockusb (`DriverAssitant`, `DriverInstall.exe`). Если
+   устройство раньше привязывалось к `usbipd`, вернуть его Windows:
+   `usbipd unbind --busid <BUSID>`.
+
+3. Запустить `RKDevTool.exe`, перевести модуль в Loader или MaskROM. Внизу окна должно
+   появиться `Found One LOADER Device` (или `MASKROM`).
+
+4. Вкладка **Upgrade Firmware** → **Firmware** → выбрать `firmware\update.img` →
+   **Upgrade**. По окончании модуль перезагружается сам. Отдельные разделы
+   записываются на вкладке **Download Image** образами из того же каталога.
+
+`rv1126.cfg` для OpenOCD в `~/rockdev_mtv3` относится к JTAG-отладке и к прошивке
+не требуется.
 
 ## 8. Типовые проблемы
 
@@ -317,6 +355,8 @@ MTV3_USB=1 sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc '
 | buildroot тянет сеть при оффлайн-сборке | проверить, что `buildroot/dl` синхронизирован (`buildroot-dl` в полном манифесте) |
 | `fakeroot`, `qemu-user` получают `EPERM` | контейнер запущен не через `run-sdk.sh` (нужен `--security-opt seccomp=unconfined`) |
 | медленно на Docker Desktop | SDK должен быть в volume, не в bind-mount с NTFS/`/mnt/c` |
+| `usbipd attach`: `Device in error state`, `rkdeveloptool ld` пусто на Windows | Rockusb через `usbipd` ненадёжен; прошивать `RKDevTool` с хоста (раздел 7.2) |
+| `usbipd attach`: `A firewall appears to be blocking the connection` при включённом VPN | в `%USERPROFILE%\.wslconfig` задать `[wsl2]` и `networkingMode=mirrored`, затем `wsl --shutdown` |
 | `No space left on device` | volume в docker data-root; проверить `docker system df`, перенести data-root |
 
 ## 9. Состояние проверки

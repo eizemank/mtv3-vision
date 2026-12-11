@@ -126,7 +126,7 @@ gcc >= 10, а wheels RKNN Toolkit 1.6.1 требуют python 3.6. Поэтом�
 |---|---|
 | `./build.sh uboot / kernel / rootfs / all / updateimg` | gcc 7.5, python 2.7/3.6, bison/flex/texinfo, fakeroot, genext2fs, i386-библиотеки для rkbin |
 | кросс-сборка SeeSharp и демона | CMake 3.27 (Kitware), ninja, ccache, тулчейн buildroot из SDK в `PATH` |
-| прошивка | `rkdeveloptool` в образе, `upgrade_tool` из SDK; `MTV3_USB=1` |
+| прошивка | Linux: `rkdeveloptool` в образе, `upgrade_tool` из SDK; `MTV3_USB=1`. Windows: `mtv3-export-img` и `RKDevTool` на хосте |
 | onnx -> rknn | стадия `--rknn`: RKNN Toolkit 1.6.1 (python 3.6, x86_64) |
 
 Файлы: `Dockerfile`, `build-image.sh` (сборка образа), `init-sdk.sh`
@@ -167,13 +167,20 @@ mtv3-cmake                     # SeeSharp -> cpp/SeeSharp/build-rv1126/mainCV
 mtv3-daemon                    # board/mtv3-rv1126/mtv3_cam_daemon
 ```
 
-Одна команда без интерактивного shell и прошивка по USB (Linux-хост; в WSL2
-устройство пробрасывается через `usbipd`):
+Одна команда без интерактивного shell и прошивка по USB (Linux-хост):
 
 ```sh
 sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc 'sdk rootfs'
 MTV3_USB=1 sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc \
    'rkdeveloptool ld && cd $RV1126_SDK && ./rkflash.sh'   # или upgrade_tool uf rockdev/update.img
+```
+
+На Windows-хосте проброс Rockusb-устройства в WSL2 через `usbipd` ненадёжен, поэтому
+образ копируется на хост и записывается `RKDevTool` (подробно — в
+`docs/MTV3_SDK_BUILD_RU.md`, раздел 7.2):
+
+```sh
+sh board/mtv3-rv1126/docker/run-sdk.sh bash -lc mtv3-export-img   # rockdev/ -> firmware/
 ```
 
 Полный цикл одной командой (изменения платы, U-Boot, ядро, rootfs, SeeSharp, демон,
