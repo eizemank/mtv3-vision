@@ -162,6 +162,8 @@ static int gPreviewMaxWidth = 960;
 static std::chrono::steady_clock::time_point gPreviewNextFrame{};
 static std::thread gPreviewThread;
 static std::atomic<int> gPreviewClients{0};
+// Зрители по потокам: [0] — аннотированный (/preview.mjpg), [1] — исходный (/source.mjpg).
+static std::atomic<int> gPreviewStreamClients[2];
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)
 static std::unique_ptr<SystemAdmin> gSystemAdmin;
 #endif
@@ -199,7 +201,7 @@ static cv::Mat resizePreview(const cv::Mat& frame, int maxWidth)
     cv::Mat resized;
     const double scale = static_cast<double>(maxWidth) / frame.cols;
     cv::resize(frame, resized, {maxWidth, std::max(1, cvRound(frame.rows * scale))},
-               0.0, 0.0, cv::INTER_AREA);
+               0.0, 0.0, cv::INTER_LINEAR);  // INTER_AREA на Cortex-A7 дороже самого JPEG
     return resized;
 }
 
@@ -218,6 +220,16 @@ static std::string encodePreview(const cv::Mat& frame, int maxWidth, int quality
 static void previewEncoderLoop()
 {
     uint64_t consumedSequence = 0;
+    // Поток без зрителей кодируется раз в секунду, чтобы /source.jpg и
+    // /preview.jpg не отдавали устаревший кадр; со зрителями — каждый кадр.
+    std::chrono::steady_clock::time_point idleEncode[2]{};
+    const auto wanted = [&](int stream) {
+        const auto now = std::chrono::steady_clock::now();
+        if (gPreviewStreamClients[stream].load() == 0 && now < idleEncode[stream])
+            return false;
+        idleEncode[stream] = now + std::chrono::seconds(1);
+        return true;
+    };
     for (;;)
     {
         cv::Mat source;
@@ -238,8 +250,12 @@ static void previewEncoderLoop()
             maxWidth = gPreviewMaxWidth;
             sequence = gPreviewInputSequence;
         }
-        std::string sourceJpeg = encodePreview(source, maxWidth, quality);
-        std::string resultJpeg = encodePreview(result, maxWidth, quality);
+        std::string sourceJpeg;
+        std::string resultJpeg;
+        if (wanted(1))
+            sourceJpeg = encodePreview(source, maxWidth, quality);
+        if (wanted(0))
+            resultJpeg = encodePreview(result, maxWidth, quality);
         {
             std::lock_guard<std::mutex> lock(gPreviewMutex);
             if (!sourceJpeg.empty())
@@ -1120,9 +1136,18 @@ static void sendMjpegStream(socket_t c, bool source)
 {
     struct ClientGuard
     {
-        ClientGuard() { ++gPreviewClients; }
-        ~ClientGuard() { --gPreviewClients; }
-    } clientGuard;
+        explicit ClientGuard(int stream) : stream_(stream)
+        {
+            ++gPreviewStreamClients[stream_];
+            ++gPreviewClients;
+        }
+        ~ClientGuard()
+        {
+            --gPreviewClients;
+            --gPreviewStreamClients[stream_];
+        }
+        int stream_;
+    } clientGuard(source ? 1 : 0);
     static constexpr char header[] =
         "HTTP/1.0 200 OK\r\n"
         "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
