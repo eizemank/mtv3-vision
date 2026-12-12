@@ -7,14 +7,19 @@
 | Функция | На MTV3 | На компьютере | Назначение |
 |---|---|---|---|
 | CDC ACM | `/dev/ttyGS0` | Linux: `/dev/ttyACM0`; Windows: `COMx` | Поток JSON-метаданных и JPEG-кадров |
-| RNDIS | `usb0`, `192.168.7.2/24` | USB Ethernet | Веб-интерфейс, HTTP API и ADB по TCP |
+| RNDIS | `usb0` или `eth0`, `192.168.7.2/24` | USB Ethernet | Веб-интерфейс, HTTP API и ADB по TCP |
 
 CDC ACM и RNDIS используют один USB-кабель. Скорость COM-порта, выбранная на
 компьютере, для USB CDC не задаёт физическую скорость передачи.
 
-Текущая конфигурация не содержит нативную USB-функцию `ffs.adb`. Поэтому ADB
-подключается по TCP через USB-интерфейс RNDIS. Для этого целевая прошивка должна
-содержать `adbd`, настроенный на TCP-порт 5555.
+USB-интерфейса ADB в конфигурации нет: ADB подключается по TCP (порт 5555) через
+RNDIS. Если в прошивке есть `adbd`, `mtv3_usb_gadget.sh` запускает его сам.
+
+Ядро Rockchip 4.19 допускает только один configfs-гаджет. Штатный
+`S50usbdevice` (гаджет `rockchip` с ADB) стартует раньше, поэтому
+`mtv3_usb_gadget.sh` сначала полностью удаляет его, а затем создаёт свой. Скрипт
+должен отработать до запуска `mainCV`: если `/dev/ttyGS0` штатного гаджета уже
+кем-то открыт, удаление гаджета блокируется до закрытия порта.
 
 ## 2. Требования к прошивке
 
@@ -42,7 +47,7 @@ install -o root -g root -m 0755 \
 /usr/bin/mtv3_usb_gadget.sh restart
 /usr/bin/mtv3_usb_gadget.sh status
 ls -l /dev/ttyGS0
-ip address show usb0
+ip address show          # RNDIS: usb0, на ядре Rockchip 4.19 — eth0
 tail -f /tmp/mtv3.usb.log
 ```
 
@@ -88,8 +93,17 @@ sudo usermod -aG dialout "$USER"
 Get-CimInstance Win32_SerialPort | Select-Object DeviceID,Name
 ```
 
-Если Windows не назначила USB-сети адрес `192.168.7.1`, найдите имя адаптера и
-задайте адрес из PowerShell с правами администратора:
+Сетевой адаптер называется `Remote NDIS Compatible Device`; драйвер штатный, ставится
+сам. Адрес `192.168.7.1` компьютер получает по DHCP от модуля (`dnsmasq`, запускается
+из `mtv3_usb_gadget.sh`; шлюз и DNS не выдаются, маршрут по умолчанию не меняется).
+
+Если `192.168.7.2` не отвечает при полученном адресе, проверьте маршрут:
+`Find-NetRoute -RemoteIPAddress 192.168.7.2`. VPN-клиент с kill switch (например,
+AmneziaVPN) добавляет локальные подсети на свой интерфейс и уводит этот трафик в
+туннель; отключите VPN или исключите `192.168.7.0/24` из туннеля.
+
+Если адрес не выдан (в rootfs нет `dnsmasq`), найдите имя адаптера и задайте адрес из
+PowerShell с правами администратора:
 
 ```powershell
 Get-NetAdapter
@@ -180,9 +194,11 @@ Receiver печатает `frame_id`, тип детектора и количе�
 
 ### 6.1. Подготовка прошивки
 
-Добавьте `adbd` в Buildroot и настройте его запуск в TCP-режиме на адресе
-`0.0.0.0:5555` или `192.168.7.2:5555`. Конкретная команда запуска зависит от
-варианта `adbd` в используемом Rockchip SDK. После запуска проверьте на MTV3:
+Добавьте `adbd` в Buildroot (`BR2_PACKAGE_ANDROID_TOOLS_ADBD=y`, уже включён в
+defconfig MTV3). `adbd` из Rockchip SDK слушает TCP 5555 только при наличии
+FunctionFS-точки `/dev/usb-ffs/adb/ep0`, поэтому `mtv3_usb_gadget.sh` создаёт
+функцию `ffs.adb`, монтирует её, но не включает в USB-конфигурацию, и запускает
+`adbd`. После загрузки проверьте на MTV3:
 
 ```sh
 command -v adbd

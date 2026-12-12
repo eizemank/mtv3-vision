@@ -315,8 +315,11 @@ dmesg | grep -Ei 'tty|uart|serial'
 ## USB CDC ACM и RNDIS
 
 `mtv3_usb_gadget.sh` создаёт составное USB-устройство: `/dev/ttyGS0` передаёт
-метаданные и JPEG-кадры протокола `usb_stream`, а `usb0` предоставляет веб-интерфейс
-по адресу `http://192.168.7.2:8081`. Профиль MTV3 включает USB-поток с ограничением
+метаданные и JPEG-кадры протокола `usb_stream`, а сетевой интерфейс RNDIS (`usb0`, на
+ядре Rockchip 4.19 — `eth0`; имя скрипт читает из configfs) предоставляет веб-интерфейс
+по адресу `http://192.168.7.2:8081`. Компьютер получает адрес `192.168.7.1` по DHCP от
+`dnsmasq` на модуле. RNDIS идёт первым интерфейсом с классом `E0/01/03` и MS OS
+descriptor `RNDIS`: иначе Windows не ставит или не запускает штатный драйвер. Профиль MTV3 включает USB-поток с ограничением
 640 пикселей и 5 FPS, чтобы не перегружать CPU.
 
 Для ядра требуются `CONFIG_USB_GADGET`, `CONFIG_USB_CONFIGFS`,
@@ -330,7 +333,6 @@ gadget на одном контроллере нельзя.
 ```sh
 /usr/bin/mtv3_usb_gadget.sh status
 ls -l /dev/ttyGS0
-ip address show usb0
 tail -f /tmp/mtv3.usb.log
 ```
 
