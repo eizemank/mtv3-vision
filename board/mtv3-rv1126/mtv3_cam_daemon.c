@@ -4,12 +4,16 @@
  *   + AWB gray-world (выходные U/V -> AWB_GAIN через rkisp-input-params)
  *   + BLS/GAMMA_OUT при старте.
  *
+ * BLS (-b) — уровень чёрного в 12-битной шкале ISP. У OV13850 он равен 16 в
+ * 10 битах, то есть 64. Завышенное значение (было 256) в тёмной сцене обнуляет
+ * красный и синий каналы: кадр тёмный и зелёный, AWB упирается в предел.
+ *
  * Объединяет и заменяет mtv3_mp_ae.c и mtv3_isp_params.c (те остаются как
  * отладочные утилиты). Граф должен быть поднят init_mp.sh.
  *
  * Сборка: $CC -O2 -Wall -o mtv3_cam_daemon mtv3_cam_daemon.c -lm
  * Запуск: mtv3_cam_daemon [-w 2112] [-h 1568] [-t 110] [-f 30] [--hz 50]
- *                         [-b 256] [--awb 1] [-n 0] [-o /tmp/dump.nv12] [--shm]
+ *                         [-b 64] [--awb 1] [-n 0] [-o /tmp/dump.nv12] [--shm]
  *
  * --shm: публикация кадров в /dev/shm/mtv3cam (ринг NV12 на 3 слота) для
  * приложения (SeeSharpPy ShmSource). Для CV задавайте уменьшенный -w/-h
@@ -33,6 +37,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <linux/videodev2.h>
+#include <linux/v4l2-subdev.h>
 
 /* rkisp2-config.h написан в kernel-стиле: шим типов для юзерспейса */
 #include <linux/types.h>
@@ -337,11 +342,14 @@ static void shm_write(const uint8_t *frame)
 int main(int argc, char **argv)
 {
 	int W = 2112, H = 1568, target = 110, fps = 30, hz = 50;
-	int nframes = 0, bls = 256, awb_en = 1, sat_pct = 130, ccm_sel = 0;
+	int nframes = 0, bls = 64, awb_en = 1, sat_pct = 130, ccm_sel = 0;
 	int shm_en = 0;
 	const char *dump = NULL;
 	char vdev[64], sdev[64];
 	int i, vfd, sfd;
+
+	/* stdout уходит в файл журнала: без построчной буферизации он пуст */
+	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-w")) W = atoi(argv[++i]);
@@ -432,11 +440,19 @@ int main(int argc, char **argv)
 		g_max = qmax;
 	}
 	g_ctrl(sfd, V4L2_CID_VBLANK, &vblank);
-	int vts = H + (vblank > 0 ? vblank : 40);
+	/* VTS считается по высоте кадра сенсора, а не выходного: mainpath может
+	 * уменьшать кадр (-w/-h), а время строки задаёт режим сенсора. */
+	int sensor_h = H;
+	struct v4l2_subdev_format sf = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 0 };
+	if (!xioctl(sfd, VIDIOC_SUBDEV_G_FMT, &sf) && sf.format.height > 0)
+		sensor_h = sf.format.height;
+	else
+		fprintf(stderr, "sensor format unknown, VTS from output height\n");
+	int vts = sensor_h + (vblank > 0 ? vblank : 40);
 	double line_us = 1e6 / (double)fps / (double)vts;
 	int flick = hz ? (int)((hz == 50 ? 10000.0 : 8333.0) / line_us + 0.5) : 0;
-	printf("exp[%d..%d] gain[%d..%d] vts=%d line=%.2fus flick=%d\n",
-	       exp_min, exp_max, g_min, g_max, vts, line_us, flick);
+	printf("exp[%d..%d] gain[%d..%d] sensor_h=%d vts=%d line=%.2fus flick=%d\n",
+	       exp_min, exp_max, g_min, g_max, sensor_h, vts, line_us, flick);
 
 	/* формат и буферы MP */
 	struct v4l2_format fmt = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
@@ -573,9 +589,11 @@ int main(int argc, char **argv)
 			if (ratio > 1.09 || ratio < 0.91) {
 				double ev = (double)cur_exp * (double)cur_gain * ratio;
 				int32_t ne = (int32_t)(ev / (double)(g_min * 2));
+				/* сначала предел, потом кратность периоду мерцания:
+				 * иначе максимум экспозиции оказывался некратным */
+				if (ne > exp_max - 8) ne = exp_max - 8;
 				if (flick && ne > flick)
 					ne = (ne / flick) * flick;
-				if (ne > exp_max - 8) ne = exp_max - 8;
 				if (ne < exp_min) ne = exp_min;
 				int32_t ng = (int32_t)(ev / (double)ne);
 				if (ng < g_min) ng = g_min;
