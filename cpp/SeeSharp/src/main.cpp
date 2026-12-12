@@ -40,6 +40,9 @@
 #include <unistd.h>
 #endif
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <atomic>
 #include <cstdio>
 #include <condition_variable>
@@ -1547,6 +1550,17 @@ static void controlServer(int port)
 
 int main(int argc, char** argv)
 {
+#ifdef __GLIBC__
+    // Буферы кадра (2-3 МБ) glibc по умолчанию берёт через mmap и возвращает ядру
+    // при каждом освобождении: на каждый кадр это несколько mmap/munmap и тысячи
+    // page fault с обнулением страниц. Поднять порог mmap нельзя (в 32-битной
+    // glibc максимум 512 КБ), поэтому mmap для malloc выключен, арена одна
+    // (куча потоковой арены ограничена 1 МБ), а вершина кучи не усекается:
+    // большие блоки остаются в куче и переиспользуются.
+    mallopt(M_ARENA_MAX, 1);
+    mallopt(M_MMAP_MAX, 0);
+    mallopt(M_TRIM_THRESHOLD, 256 * 1024 * 1024);
+#endif
     // --dump N [--dump-dir D]: каждые N кадров сохранять D/last.jpg (результат)
     // и D/last_src.jpg (исходник); файлы перезаписываются — tmpfs не растёт
     // --config P: путь к config.json (по умолчанию ./config.json)
