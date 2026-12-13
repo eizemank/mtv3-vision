@@ -2,6 +2,8 @@
 #include "processing/blob_color_mask.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <map>
 
 // -*-*-*-*- "It's a battle between code readability and performance" -*-*-*-*-
@@ -33,8 +35,11 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> BlobProcessor::process(cv::Mat& fr
         params_.enableMultiColorDetection && !params_.multiColorBlobParams.empty();
     // Одноцветные области нужны и связанным объектам как компоненты, поэтому
     // ищутся, пока включена хотя бы одна из двух детекций.
+    // Редактору связанных объектов области нужны и при выключенных детекциях:
+    // по ним объект собирается на видео.
+    const bool wantDiagnostics = diagnosticsWanted();
     std::unordered_map<int, std::vector<DetectedBlob>> detectedOneColorBlobs;
-    if (params_.enableOneColorDetection || multiColorEnabled)
+    if (params_.enableOneColorDetection || multiColorEnabled || wantDiagnostics)
         detectedOneColorBlobs = getOneColorBlobs(frame);
 
     // If we want to show on result frame only searched blobs, then use binarisation
@@ -43,6 +48,21 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> BlobProcessor::process(cv::Mat& fr
     if (multiColorEnabled)
     {
         multiColorBlobs = getMultiColorBlobs(detectedOneColorBlobs);
+    }
+    if (wantDiagnostics)
+    {
+        nlohmann::json diagnostics =
+            buildDiagnostics(frame.size(), detectedOneColorBlobs, multiColorBlobs);
+        std::lock_guard<std::mutex> lock(diagnosticsMutex_);
+        diagnostics_ = std::move(diagnostics);
+        diagnosticsStored_ = true;
+    }
+    else if (diagnosticsStored_)
+    {
+        // никто не смотрит: устаревший снимок не должен достаться следующему зрителю
+        std::lock_guard<std::mutex> lock(diagnosticsMutex_);
+        diagnostics_ = nullptr;
+        diagnosticsStored_ = false;
     }
     // Отдельные области выключены: они послужили только компонентами связанных
     // объектов и в метаданные и на кадр результата не выводятся.
@@ -153,7 +173,7 @@ std::vector<DetectedMulticolorBlob> BlobProcessor::getMultiColorBlobs(std::unord
             // Now we have base node angle, so we can calculate the angle for the other nodes,
             // because they are relative to the base link angle
             double baseLinkLength = linkCandidates[0].length;
-            double baseLinkAngle = linkCandidates[0].angle;
+            double baseLinkAngle = linkCandidates[0].rawAngle;
             for (size_t i = 0; i < nodeCombination.size(); ++i) // TODO (DD): Move this code to the function
             {
                 auto& currentNode = nodeCombination[i];
@@ -308,24 +328,10 @@ bool BlobProcessor::defineAndCheckLinkCandidates(std::vector<LinkCandidate>& lin
             secondNodeIndex >= nodeCombination.size())
             return false;
 
-        cv::Point2f p1 = nodeCombination[firstNodeIndex].detectedBlob.center;
-        cv::Point2f p2 = nodeCombination[secondNodeIndex].detectedBlob.center;
-        auto linkId = linkSettings.id.c_str();
-
-        LinkCandidate linkCandidate;
-        if (linkSettings.isBaseLink())
-        {
-            linkCandidate = LinkCandidate::CreateBaseLink(linkId, p1, p2, baseNodeSize, baseNodeAngle);
-            baseLinkLength = linkCandidate.length;
-            baseLinkAngle = linkCandidate.angle;
-        }
-        else
-        {
-            linkCandidate = LinkCandidate::CreateRegularLink(linkId, p1, p2, baseLinkLength, baseLinkAngle);
-        }
-
-        // Calculate the score for the link
-        calculateLinkSimilarity(linkSettings, linkCandidate);
+        // Create the link, its properties and the score (shared with diagnostics)
+        LinkCandidate linkCandidate = makeLinkCandidate(
+            linkSettings, nodeCombination, baseNodeSize, baseNodeAngle,
+            baseLinkLength, baseLinkAngle);
 
         if (!isLinkMatching(linkCandidate, linkSettings))
             return false;
@@ -733,4 +739,297 @@ void BlobProcessor::applyMorphology(cv::Mat& mask)
     cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, {5, 5}); // or cv::MORPH_RECT
     cv::morphologyEx(mask, mask, cv::MORPH_OPEN, kernel);
     cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, kernel);
+}
+
+// ---------------------------------------------------------------- diagnostics
+
+namespace
+{
+long long steadyNowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Угол связи — направление ненаправленной линии: 2 и 178 градусов отличаются на
+// 4 градуса, а не на 176. Если измеренное значение не попало в допуск, а
+// сдвинутое на 180 градусов (ближайшее к целевому) попадает — берётся оно.
+// Значение, которое и так в допуске, не меняется: старые конфигурации с
+// широкими диапазонами дают прежние оценки.
+void fitAngleToRange(double& angle, const CriterionParams& criterion)
+{
+    if (criterion.isInRange(angle))
+        return;
+    const double shifted = angle - 180.0 * std::round((angle - criterion.goal) / 180.0);
+    if (criterion.isInRange(shifted))
+        angle = shifted;
+}
+
+// Результат проверки одной комбинации областей без раннего выхода
+struct CombinationCheck
+{
+    int failures = 0;
+    double overall = 0.0;
+    std::vector<NodeCandidate> nodes;
+    std::vector<LinkCandidate> links;
+    std::vector<char> linkValid;
+};
+
+nlohmann::json finiteOrNull(double value)
+{
+    return std::isfinite(value) ? nlohmann::json(value) : nlohmann::json(nullptr);
+}
+} // namespace
+
+bool BlobProcessor::diagnosticsWanted() const
+{
+    return steadyNowMs() < diagnosticsWantedUntilMs_.load();
+}
+
+nlohmann::json BlobProcessor::diagnostics()
+{
+    diagnosticsWantedUntilMs_ = steadyNowMs() + 3000;
+    std::lock_guard<std::mutex> lock(diagnosticsMutex_);
+    return diagnostics_;
+}
+
+/// @brief Создаёт связь между областями комбинации и считает её оценку
+/// @details Общая часть сопоставления и диагностики. Базовая связь задаёт
+///          baseLinkLength/baseLinkAngle для остальных связей шаблона.
+LinkCandidate BlobProcessor::makeLinkCandidate(
+    const LinkSettings& linkSettings,
+    const std::vector<NodeCandidate>& nodeCombination,
+    double baseNodeSize, double baseNodeAngle,
+    double& baseLinkLength, double& baseLinkAngle)
+{
+    const cv::Point2f p1 = nodeCombination[linkSettings.getFirstNodeId()].detectedBlob.center;
+    const cv::Point2f p2 = nodeCombination[linkSettings.getSecondNodeId()].detectedBlob.center;
+    const char* linkId = linkSettings.id.c_str();
+
+    LinkCandidate linkCandidate;
+    if (linkSettings.isBaseLink())
+    {
+        linkCandidate = LinkCandidate::CreateBaseLink(linkId, p1, p2, baseNodeSize, baseNodeAngle);
+        baseLinkLength = linkCandidate.length;
+        baseLinkAngle = linkCandidate.rawAngle;
+    }
+    else
+    {
+        linkCandidate = LinkCandidate::CreateRegularLink(linkId, p1, p2, baseLinkLength, baseLinkAngle);
+    }
+    fitAngleToRange(linkCandidate.angle, linkSettings.angleAbsolute);
+    fitAngleToRange(linkCandidate.relativeAngle, linkSettings.angleRelative);
+
+    calculateLinkSimilarity(linkSettings, linkCandidate);
+    return linkCandidate;
+}
+
+nlohmann::json BlobProcessor::buildDiagnostics(
+    const cv::Size& frameSize,
+    const std::unordered_map<int, std::vector<DetectedBlob>>& oneColorBlobs,
+    const std::vector<DetectedMulticolorBlob>& multiColorBlobs)
+{
+    using nlohmann::json;
+    json result;
+    result["frame"] = {frameSize.width, frameSize.height};
+    result["multicolor_enabled"] = params_.enableMultiColorDetection;
+
+    // Одноцветные области кадра: по ним редактор собирает объект щелчками
+    std::vector<const DetectedBlob*> all;
+    for (const auto& group : oneColorBlobs)
+        for (const DetectedBlob& blob : group.second)
+            all.push_back(&blob);
+    std::sort(all.begin(), all.end(), [](const DetectedBlob* a, const DetectedBlob* b) {
+        if (a->colorPatternId != b->colorPatternId)
+            return a->colorPatternId < b->colorPatternId;
+        if (a->center.x != b->center.x)
+            return a->center.x < b->center.x;
+        return a->center.y < b->center.y;
+    });
+    json blobs = json::array();
+    for (const DetectedBlob* blob : all)
+        blobs.push_back({
+            {"pattern", blob->colorPatternId},
+            {"x", blob->center.x}, {"y", blob->center.y},
+            {"box", {blob->boundingBox.x, blob->boundingBox.y,
+                     blob->boundingBox.width, blob->boundingBox.height}},
+            {"area", blob->area},
+            {"width", blob->boundingBox.width},
+            {"height", blob->boundingBox.height},
+            {"max_axis", blob->maxAxis.length},
+            {"convex_area", blob->boundingBox.area()},
+            {"axis_angle", blob->maxAxis.angle}});
+    result["blobs"] = std::move(blobs);
+
+    json patterns = json::array();
+    for (const auto& pattern : params_.multiColorBlobParams)
+    {
+        json item = {{"id", pattern.id},
+                     {"size_measure", sizeMeasureToString(pattern.sizeMeasure)}};
+
+        // Полная проверка комбинации: те же шаги, что в getMultiColorBlobs, но
+        // без выхода на первой неудаче — считается число несошедшихся проверок.
+        const auto evaluate = [&](const std::vector<NodeCandidate>& combination) {
+            CombinationCheck check;
+            check.nodes = combination;
+            double baseNodeSize = 0.0;
+            for (size_t i = 0; i < check.nodes.size(); ++i)
+            {
+                const NodeSettings& settings = pattern.nodes[i];
+                const double nodeSize = getRelativeBlobSize(
+                    baseNodeSize, check.nodes[i].detectedBlob, settings, pattern.sizeMeasure);
+                if (!settings.size.isInRange(nodeSize))
+                    ++check.failures;
+                if (settings.isBaseNode())
+                    baseNodeSize = nodeSize;
+                check.nodes[i].size = nodeSize;
+            }
+
+            baseNodeSize = check.nodes[0].size;
+            const double baseNodeAngle = check.nodes[0].detectedBlob.maxAxis.angle;
+            double baseLinkLength = 0.0;
+            double baseLinkAngle = 0.0;
+            for (const LinkSettings& settings : pattern.links)
+            {
+                const bool valid = settings.id.find('-') != std::string::npos &&
+                                   settings.getFirstNodeId() < check.nodes.size() &&
+                                   settings.getSecondNodeId() < check.nodes.size();
+                check.linkValid.push_back(valid);
+                if (!valid)
+                {
+                    check.links.push_back(LinkCandidate());
+                    ++check.failures;
+                    continue;
+                }
+                const LinkCandidate link = makeLinkCandidate(
+                    settings, check.nodes, baseNodeSize, baseNodeAngle,
+                    baseLinkLength, baseLinkAngle);
+                check.failures += !settings.lengthAbsolute.isInRange(link.length);
+                check.failures += !settings.lengthRelative.isInRange(link.relativeLength);
+                check.failures += !settings.angleAbsolute.isInRange(link.angle);
+                check.failures += !settings.angleRelative.isInRange(link.relativeAngle);
+                check.failures += !(link.score >= settings.threshold);
+                check.links.push_back(link);
+            }
+
+            const double nodeReferenceAngle = check.links.empty() ? 0.0 : check.links[0].rawAngle;
+            for (size_t i = 0; i < check.nodes.size(); ++i)
+            {
+                const NodeSettings& settings = pattern.nodes[i];
+                NodeCandidate& node = check.nodes[i];
+                node.angle = settings.isBaseNode()
+                                 ? baseNodeAngle
+                                 : node.detectedBlob.maxAxis.angle - nodeReferenceAngle;
+                check.failures += !settings.angle.isInRange(node.angle);
+                calculateNodeSimilarity(node, settings, pattern.sizeMeasure);
+                check.failures += !(node.score >= settings.threshold);
+            }
+
+            check.overall = getOverallScore(check.nodes, check.links, pattern.nodes, pattern.links);
+            check.failures += !(check.overall >= pattern.overallThreshold);
+            return check;
+        };
+
+        const auto found = std::find_if(
+            multiColorBlobs.begin(), multiColorBlobs.end(),
+            [&](const DetectedMulticolorBlob& blob) { return blob.patternId == pattern.id; });
+        item["matched"] = found != multiColorBlobs.end();
+
+        const auto candidates = getNodeCandidates(pattern.nodes, oneColorBlobs);
+        json counts = json::array();
+        bool complete = !candidates.empty();
+        for (const auto& group : candidates)
+        {
+            counts.push_back(group.size());
+            complete = complete && !group.empty();
+        }
+        item["candidates"] = counts;
+
+        CombinationCheck best;
+        bool evaluated = false;
+        if (found != multiColorBlobs.end() &&
+            found->nodeCandidates.size() == pattern.nodes.size() && !pattern.nodes.empty())
+        {
+            best = evaluate(found->nodeCandidates);   // то, что сопоставление приняло
+            evaluated = true;
+        }
+        else if (complete)
+        {
+            // Лучшая из комбинаций: меньше всего несошедшихся проверок, затем
+            // выше общая оценка. Перебор ограничен, чтобы не тормозить кадр.
+            constexpr int kMaxCombinations = 20000;
+            std::vector<size_t> indices(candidates.size(), 0);
+            std::vector<NodeCandidate> combination(candidates.size());
+            int count = 0;
+            bool finished = false;
+            while (!finished && count < kMaxCombinations)
+            {
+                for (size_t i = 0; i < candidates.size(); ++i)
+                    combination[i] = candidates[i][indices[i]];
+                const CombinationCheck check = evaluate(combination);
+                if (!evaluated || check.failures < best.failures ||
+                    (check.failures == best.failures && check.overall > best.overall))
+                {
+                    best = check;
+                    evaluated = true;
+                }
+                ++count;
+                size_t position = 0;
+                while (position < indices.size() && ++indices[position] == candidates[position].size())
+                    indices[position++] = 0;
+                finished = position == indices.size();
+            }
+            item["combinations"] = count;
+        }
+
+        if (evaluated)
+        {
+            json nodes = json::array();
+            for (size_t i = 0; i < best.nodes.size(); ++i)
+            {
+                const NodeSettings& settings = pattern.nodes[i];
+                const NodeCandidate& node = best.nodes[i];
+                nodes.push_back({
+                    {"pattern", node.detectedBlob.colorPatternId},
+                    {"x", node.detectedBlob.center.x}, {"y", node.detectedBlob.center.y},
+                    {"size", finiteOrNull(node.size)},
+                    {"angle", finiteOrNull(node.angle)},
+                    {"score", finiteOrNull(node.score)},
+                    {"ok", {{"size", settings.size.isInRange(node.size)},
+                            {"angle", settings.angle.isInRange(node.angle)},
+                            {"threshold", node.score >= settings.threshold}}}});
+            }
+            json links = json::array();
+            for (size_t i = 0; i < best.links.size(); ++i)
+            {
+                const LinkSettings& settings = pattern.links[i];
+                const LinkCandidate& link = best.links[i];
+                if (!best.linkValid[i])
+                {
+                    links.push_back({{"id", settings.id}, {"valid", false}});
+                    continue;
+                }
+                links.push_back({
+                    {"id", settings.id}, {"valid", true},
+                    {"length", finiteOrNull(link.length)},
+                    {"relative_length", finiteOrNull(link.relativeLength)},
+                    {"angle", finiteOrNull(link.angle)},
+                    {"relative_angle", finiteOrNull(link.relativeAngle)},
+                    {"score", finiteOrNull(link.score)},
+                    {"ok", {{"length_absolute", settings.lengthAbsolute.isInRange(link.length)},
+                            {"length_relative", settings.lengthRelative.isInRange(link.relativeLength)},
+                            {"angle_absolute", settings.angleAbsolute.isInRange(link.angle)},
+                            {"angle_relative", settings.angleRelative.isInRange(link.relativeAngle)},
+                            {"threshold", link.score >= settings.threshold}}}});
+            }
+            item["nodes"] = std::move(nodes);
+            item["links"] = std::move(links);
+            item["overall"] = finiteOrNull(best.overall);
+            item["overall_ok"] = best.overall >= pattern.overallThreshold;
+            item["failures"] = best.failures;
+        }
+        patterns.push_back(std::move(item));
+    }
+    result["patterns"] = std::move(patterns);
+    return result;
 }

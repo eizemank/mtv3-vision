@@ -170,14 +170,22 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> ClassifierProcessor::process(cv::M
         char text[128];
         snprintf(text, sizeof(text), "%s %.2f", label.c_str(), score);
         const bool accepted = score >= params_.scoreThreshold;
-        const cv::Scalar color = accepted ? cv::Scalar(0, 220, 0) : cv::Scalar(128, 128, 128);
-        // Цвета класса из class_colors; результат ниже порога остаётся серым
+        const cv::Scalar gray(128, 128, 128);
+        const cv::Scalar color = accepted ? cv::Scalar(0, 220, 0) : gray;
+        // Цвета класса из class_colors. Результат ниже порога рисуется цветом
+        // класса, приглушённым к серому: цвет класса узнаётся, а неуверенный
+        // результат отличается от принятого (у стандартной модели на 1000
+        // классов уверенность почти всегда ниже порога, и цвета не были видны).
         cv::Scalar boxColor = color, labelColor = color;
-        if (const ClassColors* custom = accepted
-                ? findClassColors(params_.classColors, label, best) : nullptr)
+        if (const ClassColors* custom = findClassColors(params_.classColors, label, best))
         {
-            boxColor = custom->box.value_or(color);
-            labelColor = custom->label.value_or(color);
+            const auto shade = [&](const std::optional<cv::Scalar>& own) {
+                if (!own)
+                    return color;
+                return accepted ? *own : (*own + gray) * 0.5;
+            };
+            boxColor = shade(custom->box);
+            labelColor = shade(custom->label);
         }
 
         if (wholeFrame)

@@ -79,9 +79,13 @@ RknnYoloProcessor::RknnYoloProcessor(const YoloParams& params) : params_(params)
         (params_.outputHasObjectness ? 6 : 5) + params_.maskCoefficients;
     if (params_.outputAttributes < minimumAttributes)
         throw std::runtime_error("RknnYoloProcessor: too few output attributes");
+    // Форма предлагает channels_first и channels_last; predictions_first —
+    // прежнее название channels_last ([1, рамки, атрибуты]) из старых конфигов.
     if (params_.outputLayout != "channels_first" &&
+        params_.outputLayout != "channels_last" &&
         params_.outputLayout != "predictions_first")
-        throw std::runtime_error("RknnYoloProcessor: unsupported output_layout");
+        throw std::runtime_error("RknnYoloProcessor: output_layout must be "
+                                 "channels_first or channels_last: " + params_.outputLayout);
     if (!loadModel())
         throw std::runtime_error(
             "RknnYoloProcessor: can't load " + params_.modelRknn +

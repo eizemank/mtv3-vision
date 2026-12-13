@@ -19,6 +19,7 @@
 #include <opencv2/opencv.hpp>
 
 #include "config/config_reader.hpp"
+#include "platform/hw_jpeg.hpp"
 #include "pipeline/pipeline.hpp"
 #include "processing/processing_manager.hpp"
 #include "transport/uart_rx_log.hpp"
@@ -110,6 +111,8 @@ static int64_t cfgMtime(const std::string& path)
 
 // применение конфига к живому конвейеру (ставится в main); "" = успех
 static std::function<std::string(const nlohmann::json&)> gApply;
+// диагностика текущего детектора для редактора связанных объектов (/blobs.json)
+static std::function<nlohmann::json()> gDiagnostics;
 
 // Транспорты пересоздаются при смене секции transports (web UI, вахтёр).
 // Пересоздаёт отдельный поток: gApply зовёт и рабочий поток DXL (смена
@@ -172,6 +175,27 @@ static std::unique_ptr<SystemAdmin> gSystemAdmin;
 #endif
 // режим обучения нейросети: страница /train и API /train/api/*
 static std::unique_ptr<TrainingService> gTraining;
+// Конфигурация, с которой сейчас работает конвейер (последняя успешно
+// применённая). После «Применить» без «Сохранить» она отличается от
+// config.json; по ней страница обучения показывает работающую модель.
+static std::mutex gLiveConfigMutex;
+static nlohmann::json gLiveConfig;
+
+// Основа для правок, которые применяются и сразу сохраняются (развёртывание
+// модели, смена детектора по DXL): действующая конфигурация, чтобы изменения,
+// применённые без «Сохранить», не терялись. Если её ещё нет — config.json.
+static nlohmann::json liveConfigOrFile()
+{
+    {
+        std::lock_guard<std::mutex> lock(gLiveConfigMutex);
+        if (gLiveConfig.is_object())
+            return gLiveConfig;
+    }
+    std::ifstream input(gConfigPath);
+    nlohmann::json config;
+    input >> config;
+    return config;
+}
 
 static void configurePreview(const nlohmann::json& config)
 {
@@ -190,7 +214,11 @@ static void updatePreview(const cv::Mat& source, const cv::Mat& result)
     std::lock_guard<std::mutex> lock(gPreviewMutex);
     if (!gPreviewEnabled || gPreviewClients.load() == 0 || now < gPreviewNextFrame)
         return;
-    gPreviewNextFrame = now + std::chrono::milliseconds(1000 / gPreviewMaxFps);
+    // Срок следующего кадра отсчитывается от прошлого срока, а не от "сейчас":
+    // иначе при лимите, близком к частоте камеры, дрожание прихода кадров
+    // выбрасывает каждый третий (30 кадр/с превращались в 20).
+    gPreviewNextFrame = std::max(
+        gPreviewNextFrame + std::chrono::milliseconds(1000 / gPreviewMaxFps), now);
     gPreviewSourceFrame = source.clone();
     gPreviewResultFrame = result.clone();
     ++gPreviewInputSequence;
@@ -208,10 +236,15 @@ static cv::Mat resizePreview(const cv::Mat& frame, int maxWidth)
     return resized;
 }
 
-static std::string encodePreview(const cv::Mat& frame, int maxWidth, int quality)
+static std::string encodePreview(HwJpegEncoder& hardware, const cv::Mat& frame,
+                                 int maxWidth, int quality)
 {
     if (frame.empty())
         return {};
+    // Аппаратный путь (RGA + VEPU2 на MTV3); при отказе — программный ниже.
+    std::string hardwareJpeg;
+    if (hardware.encode(frame, maxWidth, quality, hardwareJpeg))
+        return hardwareJpeg;
     const cv::Mat resized = resizePreview(frame, maxWidth);
     std::vector<uchar> encoded;
     const std::vector<int> encodeParams{cv::IMWRITE_JPEG_QUALITY, quality};
@@ -223,6 +256,7 @@ static std::string encodePreview(const cv::Mat& frame, int maxWidth, int quality
 static void previewEncoderLoop()
 {
     uint64_t consumedSequence = 0;
+    HwJpegEncoder hardware;
     // Поток без зрителей кодируется раз в секунду, чтобы /source.jpg и
     // /preview.jpg не отдавали устаревший кадр; со зрителями — каждый кадр.
     std::chrono::steady_clock::time_point idleEncode[2]{};
@@ -256,9 +290,9 @@ static void previewEncoderLoop()
         std::string sourceJpeg;
         std::string resultJpeg;
         if (wanted(1))
-            sourceJpeg = encodePreview(source, maxWidth, quality);
+            sourceJpeg = encodePreview(hardware, source, maxWidth, quality);
         if (wanted(0))
-            resultJpeg = encodePreview(result, maxWidth, quality);
+            resultJpeg = encodePreview(hardware, result, maxWidth, quality);
         {
             std::lock_guard<std::mutex> lock(gPreviewMutex);
             if (!sourceJpeg.empty())
@@ -383,7 +417,8 @@ static std::string saveConfigAtomic(const nlohmann::json& j)
 
 // Веб-интерфейс управления (:8081):
 //   GET  /            — страница: превью (:8080), выбор анализатора, редактор конфига
-//   GET  /config      — текущий config.json
+//   GET  /config      — действующая конфигурация (после «Применить» отличается от файла)
+//   GET  /blobs.json  — режим blobs: области кадра и диагностика связанных объектов
 //   POST /config      — сохранить config.json (валидация json; применит вахтёр)
 //   GET  /mode/<имя>  — быстрое переключение processing_mode
 //   GET  /train       — режим обучения нейросети (TrainingService)
@@ -421,6 +456,9 @@ details details>summary{font-weight:normal;color:#9bd}
 .linkedEditor{border:1px solid #475847;background:#141a14;padding:10px;margin:8px 0}
 .linkedEditor h4{margin:4px 0 8px;color:#bdb}.linkedGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:6px}
 .linkedCard,.linkedRow{border:1px solid #384838;background:#1a211a;padding:7px}.linkedCard select,.linkedRow select{background:#222;color:#eee;border:1px solid #555;padding:4px}
+.linkedStatus{border-left:4px solid #777;background:#10140f;padding:6px 9px;margin:6px 0 8px;font-size:13px;line-height:1.5}.linkedStatus.ok{border-color:#3ddc84}.linkedStatus.fail{border-color:#ff5a5a}
+.linkedStatus .title{font-weight:bold;color:#eee}.linkedStatus .good{color:#9fd8a8}.linkedStatus .bad{color:#ffa0a0}
+.linkedTeach{border:1px dashed #28b4ff;background:#101a20;padding:8px;margin:6px 0}.linkedTeach .row{flex-wrap:wrap;gap:6px 16px}.linkedTeach label{flex:initial}.linkedTeach select{background:#222;color:#eee;border:1px solid #555;padding:4px}
 .linkedRow{display:flex;align-items:center;gap:6px;margin-top:5px}.linkedRow span{color:#9bd}.danger{color:#fbb;border-color:#744}
 .swatch{display:inline-block;width:16px;height:16px;border:1px solid #888;vertical-align:middle;margin-right:5px}
 #devTests{border-collapse:collapse;width:100%;font-size:13px}#devTests td{border-top:1px solid #333;padding:3px 6px;vertical-align:top}
@@ -580,7 +618,7 @@ function setVideoState(id,ready){
   document.getElementById(id+'Cell').classList.toggle('noVideo',!ready);
   if(id!=='src')return;
   document.getElementById('configureBlobButton').disabled=!ready;
-  if(ready)resizeSelectionOverlay();else{selectionStart=null;selectionPolygon=null;linkPreview=null;}
+  if(ready)resizeSelectionOverlay();else{selectionStart=null;selectionPolygon=null;}
 }
 function startVideoStream(id,path){
   const image=document.getElementById(id);
@@ -601,8 +639,7 @@ function updateStreams(){
 }
 window.addEventListener('resize',resizeSelectionOverlay);
 const selectionCanvas=document.getElementById('selection'),selectionContext=selectionCanvas.getContext('2d');
-let selectionStart=null,selectionPolygon=null,linkedAction=null,linkPreview=null;
-const linkedPoints={};
+let selectionStart=null,selectionPolygon=null,linkedAction=null;
 document.getElementById('configureBlobButton').disabled=true;
 startVideoStream('src','/source.mjpg');
 startVideoStream('v','/preview.mjpg');
@@ -613,20 +650,15 @@ function resizeSelectionOverlay(){
 function selectionPoint(event){const rect=selectionCanvas.getBoundingClientRect();return{x:(event.clientX-rect.left)*selectionCanvas.width/rect.width,y:(event.clientY-rect.top)*selectionCanvas.height/rect.height};}
 function drawSelection(){selectionContext.clearRect(0,0,selectionCanvas.width,selectionCanvas.height);
   if(cur!=='blob_detection')return;   // контур, компоненты и связи относятся только к режиму blobs
-  Object.entries(linkedPoints).forEach(([patternIndex,points])=>{const pattern=(((cfgObj||{}).blob_detection||{}).multicolor_patterns||[])[Number(patternIndex)];if(!pattern)return;
-    (pattern.links||[]).forEach(link=>{const ids=link.id.split('-').map(Number),a=points[ids[0]],b=points[ids[1]];if(!a||!b)return;
-      selectionContext.strokeStyle=link.id==='0-1'?'#ffa500':'#00ffff';selectionContext.lineWidth=3;selectionContext.beginPath();selectionContext.moveTo(a.x*selectionCanvas.width,a.y*selectionCanvas.height);selectionContext.lineTo(b.x*selectionCanvas.width,b.y*selectionCanvas.height);selectionContext.stroke();});
-    Object.entries(points).forEach(([nodeId,point])=>{const x=point.x*selectionCanvas.width,y=point.y*selectionCanvas.height;selectionContext.fillStyle='#fff';selectionContext.beginPath();selectionContext.arc(x,y,7,0,Math.PI*2);selectionContext.fill();selectionContext.fillStyle='#111';selectionContext.font='11px sans-serif';selectionContext.fillText('N'+nodeId,x-6,y+4);});});
-  if(linkPreview){selectionContext.strokeStyle='#28b4ff';selectionContext.lineWidth=3;selectionContext.setLineDash([7,5]);selectionContext.beginPath();selectionContext.moveTo(linkPreview.a.x,linkPreview.a.y);selectionContext.lineTo(linkPreview.b.x,linkPreview.b.y);selectionContext.stroke();selectionContext.setLineDash([]);}
+  drawLinkedOverlay();   // области кадра, выбранные части и диагностика связанных объектов
   if(selectionPolygon&&selectionPolygon.length){selectionContext.fillStyle='rgba(40,180,255,.18)';selectionContext.strokeStyle='#28b4ff';selectionContext.lineWidth=2;
     selectionContext.beginPath();selectionContext.moveTo(selectionPolygon[0].x,selectionPolygon[0].y);selectionPolygon.slice(1).forEach(point=>selectionContext.lineTo(point.x,point.y));
     if(!selectionStart&&selectionPolygon.length>=3)selectionContext.closePath();selectionContext.fill();selectionContext.stroke();}}
-selectionCanvas.onpointerdown=event=>{selectionStart=selectionPoint(event);selectionCanvas.setPointerCapture(event.pointerId);if(linkedAction&&linkedAction.type==='link')linkPreview={a:selectionStart,b:selectionStart};else selectionPolygon=[selectionStart];};
+selectionCanvas.onpointerdown=event=>{if(linkedAction&&linkedAction.type==='teach'){pickLinkedBlob(selectionPoint(event));return;}
+  selectionStart=selectionPoint(event);selectionCanvas.setPointerCapture(event.pointerId);selectionPolygon=[selectionStart];};
 selectionCanvas.onpointermove=event=>{if(!selectionStart)return;const point=selectionPoint(event);
-  if(linkedAction&&linkedAction.type==='link')linkPreview={a:selectionStart,b:point};
-  else if(!selectionPolygon.length||Math.hypot(point.x-selectionPolygon[selectionPolygon.length-1].x,point.y-selectionPolygon[selectionPolygon.length-1].y)>=3)selectionPolygon.push(point);drawSelection();};
-selectionCanvas.onpointerup=event=>{const end=selectionPoint(event),start=selectionStart;selectionStart=null;
-  if(linkedAction&&linkedAction.type==='link'){finishLinkedLine(start,end);linkPreview=null;drawSelection();return;}
+  if(!selectionPolygon.length||Math.hypot(point.x-selectionPolygon[selectionPolygon.length-1].x,point.y-selectionPolygon[selectionPolygon.length-1].y)>=3)selectionPolygon.push(point);drawSelection();};
+selectionCanvas.onpointerup=event=>{if(!selectionStart)return;selectionStart=null;
   if(selectionPolygon&&selectionPolygon.length<3)selectionPolygon=null;drawSelection();
   if(linkedAction&&linkedAction.type==='part')assignLinkedPartFromSelection(linkedAction.patternIndex,linkedAction.nodeIndex);};
 function percentile(values,fraction){values.sort((a,b)=>a-b);return values[Math.min(values.length-1,Math.floor(values.length*fraction))];}
@@ -683,7 +715,7 @@ md.appendChild(b);});
 function mark(){[...md.children].forEach(b=>b.className=b.dataset.m===cur?'act':'');const blobMode=cur==='blob_detection';document.getElementById('blobSampler').style.display=blobMode?'flex':'none';
   // Вне режима blobs разметка на исходном видео не рисуется и не принимает указатель;
   // назначенные компоненты сохраняются и появятся снова при возврате в режим.
-  selectionCanvas.style.pointerEvents=blobMode?'':'none';if(!blobMode){selectionStart=null;selectionPolygon=null;linkedAction=null;linkPreview=null;}
+  selectionCanvas.style.pointerEvents=blobMode?'':'none';if(!blobMode){selectionStart=null;selectionPolygon=null;linkedAction=null;}
   updateStreams();drawSelection();}
 function setParamTab(tab){
   paramTab=tab;
@@ -725,7 +757,7 @@ canny_threshold1:'Lower hysteresis threshold for the Canny edge detector.',canny
 hough_rho:'Distance resolution of the Hough line accumulator.',hough_theta:'Angular resolution of the Hough line accumulator in radians.',hough_threshold:'Minimum accumulator votes required to accept a line.',hough_min_line_length:'Reject line segments shorter than this length.',hough_max_line_gap:'Maximum gap between collinear segments that may be joined.',min_angle:'Smallest accepted line orientation in degrees.',max_angle:'Largest accepted line orientation in degrees.',max_lines:'Maximum number of line segments returned per frame.',
 roi_x:'Horizontal start of the processing region, normalized to frame width from 0 to 1.',roi_y:'Vertical start of the processing region, normalized to frame height from 0 to 1.',roi_width:'Processing-region width as a fraction of frame width.',roi_height:'Processing-region height as a fraction of frame height.',
 dictionary:'Predefined ArUco dictionary used to decode markers; it must match the printed markers.',marker_length:'Physical marker side length used for pose estimation, in meters.',allowed_ids:'Optional marker ID allowlist. An empty list accepts every ID.',
-model_onnx:'Path to the YOLO ONNX model, relative to the application working directory or absolute.',class_names_file:'Text file containing one class name per line in model class order.',class_names:'Inline class-name list used when no external names are supplied.',input_width:'Width to which the neural-network input is letterboxed.',input_height:'Height to which the neural-network input is letterboxed.',confidence_threshold:'Minimum class confidence required before non-maximum suppression.',nms_threshold:'Intersection-over-union threshold used to suppress overlapping boxes.',max_objects:'Maximum number of neural-network detections returned per frame.',
+model_onnx:'Path to the YOLO ONNX model, relative to the application working directory or absolute.',class_names_file:'Text file containing one class name per line in model class order.',class_names:'Inline class-name list used when no external names are supplied.',input_width:'Width to which the neural-network input is letterboxed.',input_height:'Height to which the neural-network input is letterboxed.',confidence_threshold:'Minimum class confidence required before non-maximum suppression.',nms_threshold:'Intersection-over-union threshold used to suppress overlapping boxes.',max_objects:'How many YOLO boxes are kept per frame after non-maximum suppression (NMS); the most confident ones stay. Limits both the result image and the metadata (UDP, USB, UART). Allowed range 1–100: a larger value is reduced to 100.',
 processing_mode:'Selects the active image-processing algorithm.',camera_rotation:'Clockwise rotation applied to captured frames; use 0, 90, 180, or 270 degrees.',exposure_ev:'Exposure compensation in exposure-value stops; positive values brighten the image.',white_balance_bgr:'Per-channel gain multipliers applied in blue, green, red order.',contrast:'Pixel contrast multiplier; 1 leaves contrast unchanged.',brightness:'Brightness offset added to pixel channels.',debug_mode:'Enables additional diagnostic output and debug behavior.',
 enabled:'Enables this pattern, transport, or subsystem. A disabled color pattern is ignored by single-color and composite blob detection.',host:'Destination host name or IP address.',port:'UDP or TCP destination/listening port.',jpeg_quality:'JPEG encoding quality; larger values improve quality and increase traffic.',packet_size:'Maximum UDP datagram payload size.',max_fps:'Maximum video frames transmitted each second.',device:'Linux device path used by this transport.',metadata:'Enables metadata records on this transport.',video:'Enables encoded video frames on this transport.',
 baud:'UART line speed; both ends must use the same value.',uart_binary:'Lightweight binary UART transport used to send detection metadata.',
@@ -751,7 +783,11 @@ Object.assign(ruLabels,{web_preview:'Веб-просмотр',jpeg_quality:'Ка
   resize_size:'Размер до центральной обрезки, пикс',center_crop:'Центральная обрезка вместо растяжения',swap_rb:'Поменять каналы R и B'});
 function fieldLabel(key){return language==='ru'?(ruLabels[key]||labels[key]||key.replaceAll('_',' ')):(labels[key]||key.replaceAll('_',' ').replace(/^./,c=>c.toUpperCase()));}
 // Пустая строка, если подробного описания нет: тогда у подписи нет ни подсказки, ни курсора «?».
-function fieldHint(key,path){const base=(language==='ru'?ruHints[key]:hints[key])||'',section=path&&path.length===2?(stockHints[language]||stockHints.en)[path[0]]:null,stock=section&&section[key];return stock?(base?base+' ':'')+stock:base;}
+// У max_objects в transports.uart_binary свой смысл — предел объектов в пакете, а не детектора.
+const uartPacketHint={ru:'Сколько объектов кадра попадает в один пакет бинарного UART: передаются первые N объектов (у YOLO — самые уверенные), остальные в пакет не входят. Допустимо 1–20: большее значение уменьшается до 20.',
+  en:'How many objects of a frame go into one binary UART packet: the first N are sent (for YOLO, the most confident ones), the rest are left out. Allowed range 1–20: a larger value is reduced to 20.'};
+function fieldHint(key,path){if(key==='max_objects'&&path&&path[0]==='transports'&&path[1]==='uart_binary')return uartPacketHint[language==='ru'?'ru':'en'];
+  const base=(language==='ru'?ruHints[key]:hints[key])||'',section=path&&path.length===2?(stockHints[language]||stockHints.en)[path[0]]:null,stock=section&&section[key];return stock?(base?base+' ':'')+stock:base;}
 function t2(ru,en){return language==='ru'?ru:en;}
 function contextualFieldLabel(key,path){
   if(path[0]==='transports'&&path[1]==='uart_binary')return((language==='ru'?{enabled:'Включить метаданные UART',max_objects:'Максимум объектов в пакете'}:{enabled:'Enable UART metadata',max_objects:'Maximum objects per packet'})[key]||fieldLabel(key));
@@ -799,7 +835,7 @@ function fieldRow(key,val,path){
       i.step=String(meta.step);if(meta.min!==undefined)i.min=meta.min;if(meta.max!==undefined)i.max=meta.max;}
     else if(Array.isArray(val)){i.type='text';i.value=val.join(', ');i.dataset.t='a';
       i.dataset.num=val.every(x=>typeof x==='number')?'1':'0';}
-    else if((key==='draw_color'||key==='contour_color')&&/^#[0-9a-f]{6}$/i.test(val)){i.type='color';i.value=val.toLowerCase();i.dataset.t='s';}
+    else if((key==='draw_color'||key==='contour_color'||key==='text_color')&&/^#[0-9a-f]{6}$/i.test(val)){i.type='color';i.value=val.toLowerCase();i.dataset.t='s';}
     else{i.type='text';i.value=val;i.dataset.t='s';}
   }
   i.title=hint?text.title:'JSON key: '+key; i.dataset.path=JSON.stringify(path); r.appendChild(i);
@@ -809,95 +845,9 @@ function fieldRow(key,val,path){
   }
   return r;
 }
-function linkedDefaults(){return{
-  node:id=>({id,blob_id:[id],threshold:.06,weight:255,size:{min:0,max:5000,goal:350,weight:255},circularity:{min:0,max:1,goal:.5,weight:0},inertia:{min:0,max:1,goal:.5,weight:0},convexity:{min:0,max:1,goal:.5,weight:0},angle:{min:-180,max:180,goal:0,weight:0}}),
-  link:(a,b)=>({id:a+'-'+b,threshold:0,weight:255,length_absolute:{min:0,max:100000,goal:350,weight:0},length_relative:{min:0,max:10000,goal:.5,weight:0},angle_absolute:{min:-180,max:180,goal:0,weight:0},angle_relative:{min:-180,max:180,goal:0,weight:0}})
-};}
-function syncLinkedEdit(change){cfgObj=collect();change(cfgObj.blob_detection);render();}
-function setLinkedNodeCount(patternIndex,value){syncLinkedEdit(blob=>{
-  const pattern=blob.multicolor_patterns[patternIndex],count=Math.max(2,Math.min(5,Number(value)||2)),colors=blob.one_color_patterns||[];
-  while(pattern.nodes.length<count){const id=pattern.nodes.length,node=linkedDefaults().node(id);if(colors.length)node.blob_id=[colors[Math.min(id,colors.length-1)].id];pattern.nodes.push(node);}
-  if(pattern.nodes.length>count)pattern.nodes.length=count;
-  pattern.nodes.forEach((node,index)=>node.id=index);pattern.links=pattern.links.filter(link=>link.id.split('-').every(id=>Number(id)<count));
-  if(count>=2&&!pattern.links.some(link=>link.id==='0-1'))pattern.links.unshift(linkedDefaults().link(0,1));
-  const points=linkedPoints[patternIndex]||{};Object.keys(points).forEach(id=>{if(Number(id)>=count)delete points[id];});
-});}
-function startLinkedPartSelection(patternIndex,nodeIndex){
-  cfgObj=collect();linkedAction={type:'part',patternIndex,nodeIndex};selectionPolygon=null;linkPreview=null;st.textContent=t2('Обведите контур объекта для компонента N'+nodeIndex+'.','Trace the object contour for component N'+nodeIndex+'.');render();
-}
-function assignLinkedPartFromSelection(patternIndex,nodeIndex){
-  if(!selectionPolygon||selectionPolygon.length<3){st.textContent=t2('Сначала обведите контур компонента.','Trace the component contour first.');return;}
-  cfgObj=collect();const node=cfgObj.blob_detection.multicolor_patterns[patternIndex].nodes[nodeIndex],colorId=(node.blob_id||[])[0];
-  document.getElementById('blobPattern').value=colorId;linkedPoints[patternIndex]=linkedPoints[patternIndex]||{};
-  const center=polygonCenter(selectionPolygon);linkedPoints[patternIndex][nodeIndex]={x:center.x/selectionCanvas.width,y:center.y/selectionCanvas.height};
-  linkedAction=null;configureBlobFromSelection();selectionPolygon=null;st.textContent=t2('Компонент N'+nodeIndex+' назначен цветовому шаблону '+colorId+'; шаблон перенастроен по контуру.','Component N'+nodeIndex+' assigned to blob pattern '+colorId+'; the pattern was reconfigured from the contour.');drawSelection();
-}
-function startLinkedLine(patternIndex){
-  cfgObj=collect();const points=linkedPoints[patternIndex]||{};if(Object.keys(points).length<2){st.textContent=t2('Сначала назначьте на видео хотя бы два компонента.','Assign at least two components on the video first.');return;}
-  linkedAction={type:'link',patternIndex};selectionPolygon=null;st.textContent=t2('Проведите линию от одного назначенного компонента к другому.','Draw a line from one assigned component to another.');render();
-}
-function nearestLinkedNode(patternIndex,point){let result=null,best=45;const points=linkedPoints[patternIndex]||{};
-  Object.entries(points).forEach(([id,p])=>{const distance=Math.hypot(point.x-p.x*selectionCanvas.width,point.y-p.y*selectionCanvas.height);if(distance<best){best=distance;result=Number(id);}});return result;}
-function finishLinkedLine(start,end){
-  const patternIndex=linkedAction.patternIndex,first=nearestLinkedNode(patternIndex,start),second=nearestLinkedNode(patternIndex,end);linkedAction=null;
-  if(first===null||second===null){st.textContent=t2('Начните и закончите линию на маркерах назначенных компонентов.','Start and finish the line on assigned component markers.');render();return;}
-  if(first===second){st.textContent=t2('Компонент нельзя связать сам с собой.','A component cannot be linked to itself.');render();return;}
-  cfgObj=collect();const pattern=cfgObj.blob_detection.multicolor_patterns[patternIndex],a=Math.min(first,second),b=Math.max(first,second),id=a+'-'+b,points=linkedPoints[patternIndex];
-  let link=pattern.links.find(item=>item.id===id);if(!link){link=linkedDefaults().link(a,b);pattern.links.push(link);}
-  const image=document.getElementById('src'),dx=(points[b].x-points[a].x)*image.naturalWidth,dy=(points[b].y-points[a].y)*image.naturalHeight;
-  const length=Math.hypot(dx,dy),angle=(Math.atan2(dy,dx)*180/Math.PI+180)%180;
-  link.length_absolute={min:Math.max(0,length*.75),max:length*1.25,goal:length,weight:255};
-  link.angle_absolute={min:Math.max(0,angle-15),max:Math.min(180,angle+15),goal:angle,weight:255};link.threshold=.7;
-  if(id==='0-1'){pattern.links=pattern.links.filter(item=>item!==link);pattern.links.unshift(link);}
-  st.textContent=t2('Связь '+id+' настроена: '+Math.round(length)+' пикс, '+Math.round(angle)+'°.','Link '+id+' configured: '+Math.round(length)+' px, '+Math.round(angle)+'°.');render();
-}
-function addLinkedNode(patternIndex){syncLinkedEdit(blob=>{
-  const pattern=blob.multicolor_patterns[patternIndex];
-  if(pattern.nodes.length>=5){st.textContent=t2('Связанный объект может содержать не более 5 blobs.','A linked object may contain at most 5 blobs.');return;}
-  const id=pattern.nodes.length,colors=blob.one_color_patterns||[];
-  pattern.nodes.push(linkedDefaults().node(id));
-  if(colors.length)pattern.nodes[id].blob_id=[colors[Math.min(id,colors.length-1)].id];
-});}
-function removeLinkedNode(patternIndex,nodeIndex){syncLinkedEdit(blob=>{
-  const pattern=blob.multicolor_patterns[patternIndex];
-  if(pattern.nodes.length<=2){st.textContent=t2('Связанный объект должен содержать не менее двух blobs.','A linked object must contain at least two blobs.');return;}
-  pattern.nodes.splice(nodeIndex,1);pattern.nodes.forEach((node,index)=>node.id=index);
-  pattern.links=pattern.links.map(link=>{const ids=link.id.split('-').map(Number);if(ids.includes(nodeIndex))return null;
-    link.id=(ids[0]-(ids[0]>nodeIndex?1:0))+'-'+(ids[1]-(ids[1]>nodeIndex?1:0));return link;}).filter(Boolean);
-});}
-function addLinkedRelation(patternIndex){syncLinkedEdit(blob=>{
-  const pattern=blob.multicolor_patterns[patternIndex];if(pattern.nodes.length<2)return;
-  for(let a=0;a<pattern.nodes.length;a++)for(let b=a+1;b<pattern.nodes.length;b++)if(!pattern.links.some(link=>link.id===a+'-'+b)){pattern.links.push(linkedDefaults().link(a,b));return;}
-  st.textContent=t2('Все пары компонентов уже связаны.','All component pairs are already linked.');
-});}
-function updateLinkedRelation(patternIndex,linkIndex,side,value){syncLinkedEdit(blob=>{
-  const link=blob.multicolor_patterns[patternIndex].links[linkIndex],ids=link.id.split('-').map(Number);ids[side]=Number(value);
-  if(ids[0]===ids[1]){st.textContent=t2('Компонент нельзя связать сам с собой.','A component cannot be linked to itself.');return;}link.id=ids.join('-');
-});}
-function renderLinkedBlobEditor(parent){
-  const blob=cfgObj.blob_detection;if(!blob)return;
-  const editor=el('div','linkedEditor'),title=el('h4');title.textContent=tr('linkedEditor');editor.appendChild(title);
-  (blob.multicolor_patterns||[]).forEach((pattern,patternIndex)=>{
-    const section=el('details');keepOpen(section,'linked:'+patternIndex,true);const summary=el('summary');summary.textContent=(language==='ru'?'Составной объект ':'Composite object ')+pattern.id+' — '+pattern.nodes.length+(language==='ru'?' блобов, ':' blobs, ')+pattern.links.length+(language==='ru'?' связей':' links');section.appendChild(summary);
-    const body=el('div','body'),countRow=el('div','row'),countLabel=el('label');countLabel.textContent=tr('components');countRow.appendChild(countLabel);
-    const count=el('input');count.type='number';count.min='2';count.max='5';count.value=pattern.nodes.length;count.onchange=()=>setLinkedNodeCount(patternIndex,count.value);countRow.appendChild(count);body.appendChild(countRow);
-    const guide=el('div','hint');guide.textContent=language==='ru'?'1. Задайте число компонентов. 2. Обведите каждый компонент на исходном видео через «Выбрать на видео» — это настроит его цветовой шаблон (как «Настроить blob по выделенному контуру») и запомнит положение. 3. Проведите связи между назначенными маркерами.':'1. Set component count. 2. Trace each component on the source video via "Select on video": it configures its color pattern (like "Configure blob from selected contour") and remembers the position. 3. Draw links between assigned markers.';body.appendChild(guide);
-    const grid=el('div','linkedGrid');
-    pattern.nodes.forEach((node,nodeIndex)=>{const card=el('div','linkedCard'),caption=el('div');caption.textContent=(language==='ru'?'Компонент ':'Component ')+nodeIndex+(nodeIndex===0?(language==='ru'?' (базовый)':' (base)'):'');card.appendChild(caption);
-      const select=el('select');(blob.one_color_patterns||[]).forEach(color=>{const option=el('option');option.value=color.id;option.textContent=(language==='ru'?'Шаблон блоба ':'Blob pattern ')+color.id+(color.enabled===false?(language==='ru'?' (отключён)':' (disabled)'):'');option.selected=(node.blob_id||[]).includes(color.id);select.appendChild(option);});
-      select.title=language==='ru'?'Назначьте шаблон цвета или блоба для этого компонента.':'Assign the detected color/blob pattern used by this component.';select.onchange=()=>syncLinkedEdit(b=>b.multicolor_patterns[patternIndex].nodes[nodeIndex].blob_id=[Number(select.value)]);card.appendChild(select);
-      const pick=el('button',linkedAction&&linkedAction.type==='part'&&linkedAction.patternIndex===patternIndex&&linkedAction.nodeIndex===nodeIndex?'selecting':'');pick.textContent=tr('selectVideo');pick.title=tr('selectVideoHint');pick.onclick=()=>startLinkedPartSelection(patternIndex,nodeIndex);card.appendChild(pick);
-      const remove=el('button','danger');remove.textContent=tr('remove');remove.disabled=pattern.nodes.length<=2||nodeIndex<2;remove.title=nodeIndex<2?(language==='ru'?'Компоненты 0 и 1 задают базовую связь.':'Components 0 and 1 define the base link.'):(language==='ru'?'Удалить компонент и его связи.':'Remove this component and its links.');remove.onclick=()=>removeLinkedNode(patternIndex,nodeIndex);card.appendChild(remove);grid.appendChild(card);});
-    body.appendChild(grid);const addNode=el('button');addNode.textContent=language==='ru'?'+ Добавить компонент':'+ Add component';addNode.disabled=pattern.nodes.length>=5;addNode.onclick=()=>addLinkedNode(patternIndex);body.appendChild(addNode);
-    const linksTitle=el('div');linksTitle.textContent=language==='ru'?'Пространственные связи':'Spatial links';linksTitle.style.marginTop='8px';body.appendChild(linksTitle);
-    pattern.links.forEach((link,linkIndex)=>{const ids=link.id.split('-').map(Number),row=el('div','linkedRow');
-      const baseLink=link.id==='0-1';
-      [0,1].forEach(side=>{const select=el('select');pattern.nodes.forEach((node,index)=>{const option=el('option');option.value=index;option.textContent=(language==='ru'?'Компонент ':'Component ')+index;option.selected=ids[side]===index;select.appendChild(option);});select.disabled=baseLink;select.onchange=()=>updateLinkedRelation(patternIndex,linkIndex,side,select.value);row.appendChild(select);if(side===0){const arrow=el('span');arrow.textContent='↔';row.appendChild(arrow);}});
-      if(baseLink){const base=el('span','hint');base.textContent=language==='ru'?'Базовая связь':'Base link';row.appendChild(base);}const remove=el('button','danger');remove.textContent=language==='ru'?'Удалить связь':'Remove link';remove.disabled=baseLink;remove.title=baseLink?(language==='ru'?'Связь 0–1 необходима алгоритму сопоставления.':'The 0-1 base link is required by the matcher.'):'';remove.onclick=()=>syncLinkedEdit(b=>b.multicolor_patterns[patternIndex].links.splice(linkIndex,1));row.appendChild(remove);body.appendChild(row);});
-    const drawLink=el('button',linkedAction&&linkedAction.type==='link'&&linkedAction.patternIndex===patternIndex?'selecting':'');drawLink.textContent=tr('drawLink');drawLink.onclick=()=>startLinkedLine(patternIndex);body.appendChild(drawLink);
-    const addLink=el('button');addLink.textContent='+ '+tr('manualLink');addLink.onclick=()=>addLinkedRelation(patternIndex);body.appendChild(addLink);section.appendChild(body);editor.appendChild(section);
-  });parent.appendChild(editor);
-}
+)HTML"
+#include "web/linked_editor_js.hpp"
+R"HTML(
 // Форма перестраивается при каждом изменении конфигурации; раскрытые разделы
 // запоминаются по пути параметра и после перестройки остаются раскрытыми.
 const detailsState={};
@@ -911,7 +861,7 @@ function renderClassColors(parent,section,list){
   const keys=classColorSections[section],names={label_color:t2('Подпись','Label'),box_color:t2('Рамка','Box'),contour_color:t2('Маска и контур','Mask and contour')};
   const d=el('details');keepOpen(d,JSON.stringify([section,'class_colors']),false);
   const s=el('summary'),caption=el('span','help');caption.textContent=t2('Цвета классов','Class colors')+' ['+list.length+']';
-  caption.title=t2('Свои цвета подписи, рамки и контура для отдельных классов на изображении «Результат детекции». Класс указывается названием, как в подписи на кадре, или номером. Класс без записи рисуется цветом по умолчанию. На распознавание и метаданные не влияет.','Custom label, box and contour colors for individual classes on the result image. A class is given by its name, as in the label on the frame, or by its number. A class without an entry keeps the default color. Does not affect detection or metadata.')+' JSON key: class_colors';
+  caption.title=t2('Свои цвета подписи, рамки и контура для отдельных классов на изображении «Результат детекции». Класс указывается названием, как в подписи на кадре, или номером. Класс без записи рисуется цветом по умолчанию. Результат классификации ниже порога уверенности рисуется цветом класса, приглушённым к серому. На распознавание и метаданные не влияет.','Custom label, box and contour colors for individual classes on the result image. A class is given by its name, as in the label on the frame, or by its number. A class without an entry keeps the default color. A classification result below the score threshold is drawn in the class color dimmed towards gray. Does not affect detection or metadata.')+' JSON key: class_colors';
   s.appendChild(caption);d.appendChild(s);
   const body=el('div','body'),known=el('datalist');known.id='classNames-'+section;
   ((cfgObj[section]||{}).class_names||[]).forEach(name=>{const o=el('option');o.value=name;known.appendChild(o);});body.appendChild(known);
@@ -997,6 +947,11 @@ function normalizeConfig(config){
       keys.forEach(key=>{if(!/^#[0-9a-f]{6}$/i.test(entry[key]||''))entry[key]=classColorDefault;});});});
   if((config||{}).blob_detection)delete config.blob_detection.draw_color;   // у blobs цвета заданы в шаблонах
   Object.entries(drawColorDefaults).forEach(([section,color])=>{const s=(config||{})[section];if(s&&typeof s==='object'&&s.draw_color===undefined)s.draw_color=color;});
+  // Подпись ID ArUco: без text_color сервер берёт цвет рамки с переставленными синим и
+  // зелёным каналами (#RRGGBB -> #RRBBGG), как прежний cv::aruco::drawDetectedMarkers.
+  const aruco=(config||{}).aruco_detection;
+  if(aruco&&typeof aruco==='object'&&aruco.text_color===undefined&&/^#[0-9a-f]{6}$/i.test(aruco.draw_color||''))
+    aruco.text_color='#'+aruco.draw_color.slice(1,3)+aruco.draw_color.slice(5,7)+aruco.draw_color.slice(3,5);
   (((config||{}).blob_detection||{}).one_color_patterns||[]).forEach(pattern=>{
     if(pattern.enabled===undefined)pattern.enabled=true;
     if(pattern.draw_color===undefined)pattern.draw_color='#00ff00';
@@ -1041,7 +996,10 @@ function send(ep){
     .then(r=>r.text()).then(t=>{st.textContent=serverText(t);
       adminInfo();if(ep==='/config')load(); else {cfgObj=o;cur=(o.general_params||{}).processing_mode||cur;mark();}});
 }
-function revert(){fetch('/revert').then(r=>r.text()).then(t=>{st.textContent=serverText(t);adminInfo();load();});}
+// Незавершённые действия на видео (обводка контура, сборка объекта по кадру)
+// относятся к правкам, которые откат отменяет: они сбрасываются вместе с ними.
+function clearLinkedOverlay(){selectionStart=null;selectionPolygon=null;linkedAction=null;drawSelection();}
+function revert(){fetch('/revert').then(r=>r.text()).then(t=>{st.textContent=serverText(t);adminInfo();clearLinkedOverlay();load();});}
 // Сервер отвечает на /apply, /config, /mode и /revert текстом на русском; для
 // английского интерфейса постоянные части ответа переводятся здесь.
 const serverPhrases=[['применено, но НЕ сохранено: ','applied but NOT saved: '],[' (НЕ сохранено: ',' (NOT saved: '],[' (сохранено)',' (saved)'],
@@ -1062,6 +1020,7 @@ function adminInfo(){fetch('/admin/info',{cache:'no-store'}).then(r=>r.json()).t
   document.getElementById('admTerminalOff').hidden=!!info.terminal_enabled;}).catch(()=>{});}
 adminInfo();
 load();
+pollBlobDiagnostics();
 </script></body></html>)HTML";
 
 using platform::socket_t;
@@ -1398,12 +1357,11 @@ static void controlServer(int port)
         }
         else if (sscanf(req.c_str(), "GET /mode/%63[a-z_]", mode) == 1 && mode[0])
         {
-            // смена режима — сразу постоянная (сохраняется в файл)
+            // смена режима — сразу постоянная (сохраняется в файл); основа —
+            // действующая конфигурация, чтобы не терять применённое без «Сохранить»
             try
             {
-                std::ifstream f(gConfigPath);
-                nlohmann::json j;
-                f >> j;
+                nlohmann::json j = liveConfigOrFile();
                 j["general_params"]["processing_mode"] = mode;
                 std::string err = gApply ? gApply(j) : "";
                 if (!err.empty())
@@ -1524,12 +1482,37 @@ static void controlServer(int port)
                 }
             }
         }
+        else if (req.compare(0, 16, "GET /blobs.json ") == 0 ||
+                 req.compare(0, 16, "GET /blobs.json?") == 0)
+        {
+            // Что детектор blobs видит на последнем кадре и почему связанный
+            // объект не собран; null, пока снимка нет или режим другой.
+            sendResp(c, "application/json",
+                     (gDiagnostics ? gDiagnostics() : nlohmann::json(nullptr)).dump());
+        }
         else if (req.compare(0, 12, "GET /config ") == 0)
         {
+            // Форма показывает конфигурацию, с которой работает конвейер (после
+            // «Применить» она отличается от файла), в порядке ключей файла.
+            nlohmann::json live;
+            {
+                std::lock_guard<std::mutex> lock(gLiveConfigMutex);
+                live = gLiveConfig;
+            }
             std::ifstream f(gConfigPath);
-            std::stringstream ss;
-            ss << f.rdbuf();
-            sendResp(c, "application/json", ss.str());
+            if (live.is_object())
+            {
+                nlohmann::ordered_json reference;
+                if (f)
+                    reference = nlohmann::ordered_json::parse(f, nullptr, false);
+                sendResp(c, "application/json", preserveKeyOrder(reference, live).dump(2));
+            }
+            else
+            {
+                std::stringstream ss;
+                ss << f.rdbuf();
+                sendResp(c, "application/json", ss.str());
+            }
         }
         else if (req.compare(0, 6, "GET / ") == 0 || req.compare(0, 6, "GET /?") == 0 ||
                  req.compare(0, 16, "GET /index.html") == 0)
@@ -1731,12 +1714,22 @@ int main(int argc, char** argv)
 #endif
 
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5) || defined(HOST_WEB_UI)
+    {
+        // конвейер запущен с конфигом из файла; дальше его меняет только gApply
+        std::lock_guard<std::mutex> lock(gLiveConfigMutex);
+        gLiveConfig = reader.getRawConfig();
+    }
+    gDiagnostics = [&manager] { return manager.diagnostics(); };
     // применение конфига из веб-интерфейса (проверка боем: ошибка -> текст,
     // старый анализатор остаётся живым)
     gApply = [&manager](const nlohmann::json& j) -> std::string {
         try
         {
             manager.reconfigure(runtimeConfig(j));
+            {
+                std::lock_guard<std::mutex> lock(gLiveConfigMutex);
+                gLiveConfig = j;
+            }
             configurePreview(j);
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)
             gSystemAdmin = std::make_unique<SystemAdmin>(j);
@@ -1768,9 +1761,7 @@ int main(int argc, char** argv)
             }
             try
             {
-                std::ifstream input(gConfigPath);
-                nlohmann::json config;
-                input >> config;
+                nlohmann::json config = liveConfigOrFile();
                 config["general_params"]["processing_mode"] = mode;
                 const std::string error = gApply ? gApply(config) : "not ready";
                 return error.empty() && saveConfigAtomic(config).empty();
@@ -1807,9 +1798,7 @@ int main(int argc, char** argv)
             [](const std::function<void(nlohmann::json&)>& edit) -> std::string {
                 try
                 {
-                    std::ifstream input(gConfigPath);
-                    nlohmann::json config;
-                    input >> config;
+                    nlohmann::json config = liveConfigOrFile();
                     edit(config);
                     const std::string error = gApply ? gApply(config) : "not ready";
                     return error.empty() ? saveConfigAtomic(config) : error;
@@ -1818,6 +1807,10 @@ int main(int argc, char** argv)
                 {
                     return error.what();
                 }
+            },
+            [] {
+                std::lock_guard<std::mutex> lock(gLiveConfigMutex);
+                return gLiveConfig;
             });
     }
     catch (const std::exception& error)

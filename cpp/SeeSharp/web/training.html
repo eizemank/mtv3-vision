@@ -146,6 +146,9 @@ async function navigate(){
     if(!S.route.project){S.project=null;S.projects=await api('projects');}
     else if(!S.project||previous.project!==S.route.project){S.project=await api('projects/'+pid());S.images=await api('projects/'+pid()+'/images');S.picked.clear();S.limit=60;S.jobId=null;S.job=null;}
     else if(S.route.tab!=='annotate'&&S.route.tab!=='dataset')S.project=await api('projects/'+pid());
+    // Работающую модель могли сменить в основном интерфейсе («Применить»), пока
+    // страница была открыта: «Модели» сверяются с сервером при каждом входе.
+    if(S.route.tab==='deploy')S.info=await api('info');
   }catch(e){fail(e);if(S.route.project){location.hash='#/';return;}}
   render();
   if(S.route.image&&S.project)openEditor(S.route.image);   // прямая ссылка на кадр
@@ -623,6 +626,11 @@ async function poll(){
     }
     if(!!before.job!==!!now.job&&S.project&&S.route.tab==='train'&&!now.job){await reloadProject(false);render();}
     else if(S.route.tab==='train'&&!E.open)await refreshJob(false);
+    // Пока открыты «Модели», отметка «Работает на устройстве» следует за сменой
+    // модели или режима в основном интерфейсе.
+    if(S.route.tab==='deploy'&&S.project&&!E.open){const info=await api('info');
+      const changed=info.active_model!==S.info.active_model||info.processing_mode!==S.info.processing_mode;
+      S.info=info;if(changed)render();}
   }catch(e){}
   setTimeout(poll,1500);
 }

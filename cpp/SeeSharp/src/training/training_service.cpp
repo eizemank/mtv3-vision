@@ -287,7 +287,8 @@ std::string remoteError(const HttpResult& result)
 } // namespace
 
 TrainingService::TrainingService(const json& config, std::string configPath,
-                                 std::string board, ConfigEditor editConfig)
+                                 std::string board, ConfigEditor editConfig,
+                                 ConfigSource liveConfig)
     : store_([&] {
           std::error_code error;
           fs::path directory = fs::absolute(configPath, error).parent_path();
@@ -297,7 +298,8 @@ TrainingService::TrainingService(const json& config, std::string configPath,
       }()),
       configPath_(std::move(configPath)),
       board_(std::move(board)),
-      editConfig_(std::move(editConfig))
+      editConfig_(std::move(editConfig)),
+      liveConfig_(std::move(liveConfig))
 {
     std::error_code error;
     configDirectory_ = fs::absolute(configPath_, error).parent_path();
@@ -1047,10 +1049,16 @@ json TrainingService::info() const
 {
     const json config = DatasetStore::readJson(configPath_);
     const json training = config.value("training", json::object());
-    const std::string mode = config.value("general_params", json::object())
+    // Режим и активная модель — по конфигурации, с которой работает конвейер:
+    // после «Применить» без «Сохранить» config.json на диске ещё хранит
+    // прежнюю модель, и страница считала бы её работающей.
+    json live = liveConfig_ ? liveConfig_() : json();
+    if (!live.is_object())
+        live = config;
+    const std::string mode = live.value("general_params", json::object())
                                  .value("processing_mode", "");
     // активная модель — та, что работает в текущем режиме
-    const json detector = config.value(
+    const json detector = live.value(
         mode == "classification" ? "classification" : "object_detection", json::object());
     std::error_code error;
     const auto space = fs::space(store_.root(), error);
@@ -1062,8 +1070,7 @@ json TrainingService::info() const
         {"free_mb", error ? 0 : static_cast<long long>(space.available / (1024 * 1024))},
         {"language", config.value("general_params", json::object())
                          .value("ui_language", "ru")},
-        {"processing_mode", config.value("general_params", json::object())
-                                .value("processing_mode", "")},
+        {"processing_mode", mode},
         {"active_model", fs::path(detector.value(
              board_ == "mtv3" ? "model_rknn" : "model_onnx", "")).filename().string()},
         {"defaults", {

@@ -96,7 +96,11 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& fr
     const int attributes = channelsFirst ? first : second;
     const int predictions = channelsFirst ? second : first;
     const int maskCount = prototypes.empty() ? 0 : prototypes.size[1];
-    const int classCount = attributes - 4 - maskCount;
+    // Раскладку и число атрибутов даёт сам тензор (output_layout и
+    // output_attributes нужны только RKNN). Отдельную оценку objectness
+    // (YOLOv5) по форме тензора не отличить от класса — её задаёт конфиг.
+    const int classOffset = params_.outputHasObjectness ? 5 : 4;
+    const int classCount = attributes - classOffset - maskCount;
     if (classCount < 1)
         throw std::runtime_error("YoloProcessor: invalid output attributes");
     if (channelsFirst)
@@ -120,10 +124,12 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& fr
     {
         const float* values = output.ptr<float>(row);
         cv::Mat classScores(1, classCount, CV_32F,
-                            const_cast<float*>(values + 4));
+                            const_cast<float*>(values + classOffset));
         cv::Point classIdPoint;
         double score;
         cv::minMaxLoc(classScores, nullptr, &score, nullptr, &classIdPoint);
+        if (params_.outputHasObjectness)
+            score *= values[4];
         if (score < params_.confidenceThreshold)
             continue;
         const float cx = (values[0] - padX) / scale;
@@ -175,7 +181,7 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& fr
         }
         if (maskCount > 0)
         {
-            const float* coefficients = output.ptr<float>(rows[index]) + 4 + classCount;
+            const float* coefficients = output.ptr<float>(rows[index]) + classOffset + classCount;
             metadataItem.points = drawYoloMask(prototypeMatrix, prototypes.size[2],
                                                prototypes.size[3], coefficients, box,
                                                geometry, color, result);

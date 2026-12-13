@@ -59,7 +59,8 @@ console.log('param meta tests: PASS');
 // --- fieldRow (src/main.cpp): список вместо свободного ввода, шаг числовых полей.
 // Минимальная заглушка DOM: достаточно для createElement/appendChild/dataset.
 function fakeElement(tag){const e={tagName:tag,children:[],dataset:{},appendChild(c){this.children.push(c);return c;},classList:{add(){}}};return e;}
-const rowSource=main.slice(main.indexOf('function fieldRow('),main.indexOf('function linkedDefaults('));
+// fieldRow — последняя функция своего фрагмента страницы: дальше подключается web/linked_editor_js.hpp
+const rowStart=main.indexOf('function fieldRow('),rowSource=main.slice(rowStart,main.indexOf(')HTML"',rowStart));
 const rowContext={console,JSON,String,Number,Array,Object,Math,language:'ru',modes:context.modes,modeNames:context.modeNames,
   el:(t,c)=>{const e=fakeElement(t);if(c)e.className=c;return e;},
   contextualFieldLabel:k=>k,fieldHint:k=>'hint '+k,t2:(ru,en)=>ru,setLanguage:()=>{},addBlobColorPicker:()=>{},

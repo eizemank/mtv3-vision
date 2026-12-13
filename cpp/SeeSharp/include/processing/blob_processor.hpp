@@ -1,5 +1,7 @@
 #pragma once
+#include <atomic>
 #include <functional>
+#include <mutex>
 #include <opencv2/opencv.hpp>
 #include <vector>
 #include <unordered_map>
@@ -17,8 +19,30 @@ public:
     BlobProcessor(const BlobParams& params);
 
     std::pair<cv::Mat, std::vector<BlobMetaData>> process(cv::Mat& frame) override;
+
+    /// Диагностика для редактора связанных объектов: одноцветные области
+    /// последнего кадра и по каждому шаблону связанного объекта — лучшая
+    /// комбинация областей с результатом каждой проверки. Считается, только
+    /// пока её запрашивают (вызов продлевает интерес на несколько секунд).
+    nlohmann::json diagnostics() override;
 private:
     BlobParams params_;
+
+    std::mutex diagnosticsMutex_;
+    nlohmann::json diagnostics_;
+    std::atomic<long long> diagnosticsWantedUntilMs_{0};
+    bool diagnosticsStored_ = false;     // только поток обработки
+
+    bool diagnosticsWanted() const;
+    nlohmann::json buildDiagnostics(
+        const cv::Size& frameSize,
+        const std::unordered_map<int, std::vector<DetectedBlob>>& oneColorBlobs,
+        const std::vector<DetectedMulticolorBlob>& multiColorBlobs);
+    LinkCandidate makeLinkCandidate(
+        const LinkSettings& linkSettings,
+        const std::vector<NodeCandidate>& nodeCombination,
+        double baseNodeSize, double baseNodeAngle,
+        double& baseLinkLength, double& baseLinkAngle);
 
     bool isAreaOk(double area, double minArea, double maxArea);
     bool isCircularityOk(double circularity, double minCircularity, double maxCircularity);

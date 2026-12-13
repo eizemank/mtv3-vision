@@ -78,6 +78,17 @@ public:
         return processor->process(frame);
     }
 
+    /// @brief Диагностика текущего детектора (см. IFrameProcessor::diagnostics)
+    nlohmann::json diagnostics()
+    {
+        std::shared_ptr<IFrameProcessor> processor;
+        {
+            std::lock_guard<std::mutex> lock(m_);
+            processor = frameProcessor_;
+        }
+        return processor ? processor->diagnostics() : nlohmann::json(nullptr);
+    }
+
     ProcessingType processingType()
     {
         std::lock_guard<std::mutex> lock(m_);

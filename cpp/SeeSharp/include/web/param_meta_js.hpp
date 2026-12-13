@@ -5,20 +5,20 @@
 // (извлекает блок PARAMJS и гоняет в node:vm).
 R"PARAMJS(
 // Подписи секций classification и training.
-Object.assign(labels,{region_mode:'Classification region: whole | roi | blob',roi:'ROI [x, y, w, h], frame fractions',blob_pattern_ids:'Blob pattern IDs for regions (empty = all)',crop_padding:'Region padding, fraction of box size',max_regions:'Maximum classified regions per frame',score_threshold:'Score threshold, 0–1',input_size:'Neural network input size, px',model_rknn:'RKNN model path (MTV3)',resize_size:'Resize before center crop, px',center_crop:'Center crop instead of stretch',swap_rb:'Swap R and B channels',draw_color:'Detection color',contour_color:'Contour color',mean:'Normalization mean per channel',std:'Normalization standard deviation per channel',
+Object.assign(labels,{region_mode:'Classification region: whole | roi | blob',roi:'ROI [x, y, w, h], frame fractions',blob_pattern_ids:'Blob pattern IDs for regions (empty = all)',crop_padding:'Region padding, fraction of box size',max_regions:'Maximum classified regions per frame',score_threshold:'Score threshold, 0–1',input_size:'Neural network input size, px',model_rknn:'RKNN model path (MTV3)',resize_size:'Resize before center crop, px',center_crop:'Center crop instead of stretch',swap_rb:'Swap R and B channels',draw_color:'Detection color',contour_color:'Contour color',text_color:'Marker ID text color',mean:'Normalization mean per channel',std:'Normalization standard deviation per channel',
   datasets_root:'Training projects directory',python:'Python interpreter for training',trainer_script:'Training script',server_url:'Training server URL'});
 Object.assign(hints,{region_mode:'whole classifies the entire frame, roi a fixed rectangle, blob every box found by the single-color blob detector.',roi:'Normalized rectangle used by the roi region mode.',blob_pattern_ids:'Only these single-color blob pattern IDs supply regions; an empty list uses all enabled patterns.',crop_padding:'Extra margin added around each blob box before classification; keep it equal to the value used during training.',max_regions:'Largest regions are classified first; the rest are skipped to bound inference time.',
   datasets_root:'Where training projects (frames, labels, versions, runs) are stored, relative to config.json. Read at startup.',python:'Interpreter with Ultralytics used for training on the device.',trainer_script:'Path to train_dataset.py, relative to config.json.',server_url:'Address of train_server.py offered by default in the training page.'});
 Object.assign(ruLabels,{classification:'Классификация',training:'Обучение',region_mode:'Область классификации: whole | roi | blob',roi:'ROI [x, y, w, h], доли кадра',blob_pattern_ids:'ID шаблонов blob для областей (пусто = все)',crop_padding:'Отступ вокруг области, доля размера',max_regions:'Максимум областей за кадр',score_threshold:'Порог уверенности, 0–1',input_size:'Размер входа сети, пикс',model_onnx:'Путь к модели ONNX',model_rknn:'Путь к модели RKNN (MTV3)',class_names:'Имена классов',class_names_file:'Файл имён классов',
-  datasets_root:'Каталог проектов обучения',python:'Интерпретатор Python для обучения',trainer_script:'Скрипт обучения',server_url:'Адрес сервера обучения',jpeg_quality:'Качество JPEG',draw_color:'Цвет детекции',contour_color:'Цвет контура',mean:'Среднее нормализации по каналам',std:'Стандартное отклонение нормализации по каналам'});
+  datasets_root:'Каталог проектов обучения',python:'Интерпретатор Python для обучения',trainer_script:'Скрипт обучения',server_url:'Адрес сервера обучения',jpeg_quality:'Качество JPEG',draw_color:'Цвет детекции',contour_color:'Цвет контура',text_color:'Цвет подписи ID маркера',mean:'Среднее нормализации по каналам',std:'Стандартное отклонение нормализации по каналам'});
 // Английские подсказки для ключей, у которых их не было.
 Object.assign(hints,{
   color_model:'Color model in which the bounds are defined and evaluated: HSL, HSV, RGB, CMYK, HSLuv or YCbCr.',
   ui_language:'Language of the web interface: ru or en. Does not affect detection.',
   size:'Size criterion of a component. For base component 0 it is in pixels (per the selected size measure); for the others it is a ratio to the base component size (1 = same size).',
   model_rknn:'Path to the RKNN model used on MTV3 (RV1126 NPU); ignored on CM5 and host builds.',
-  output_layout:'Layout of the YOLO output tensor: channels_first ([1, attributes, boxes]) or channels_last ([1, boxes, attributes]). Must match the exported model.',
-  output_attributes:'Number of values per box in the YOLO output: 4 box coordinates + classes (+1 when objectness is present).',
+  output_layout:'Layout of the YOLO output tensor: channels_first ([1, attributes, boxes]) or channels_last ([1, boxes, attributes]). Must match the exported model. Used only with the RKNN model on MTV3; on the host and CM5 (ONNX model) the layout is detected from the model and this field is ignored.',
+  output_attributes:'Number of values per box in the YOLO output: 4 box coordinates + classes (+1 when objectness is present, + mask coefficients for YOLO-seg). Used only with the RKNN model on MTV3: the output tensor is split into boxes by this number, and a wrong value garbles the detections. On the host and CM5 (ONNX model) it is taken from the model and this field is ignored.',
   output_has_objectness:'Enable for YOLOv5-style outputs that carry a separate objectness score before the class scores.',
   format:'Metadata encoding for UDP; only json is supported.',
   rs485:'Toggle the RS-485 direction pin around each transmission.',
@@ -33,6 +33,7 @@ Object.assign(hints,{
   input_height:'Neural network input height in pixels. Must match the size the model was exported with (640 for the stock yolo11n.onnx).',
   draw_color:'Color used to draw detections on the result image: lines, circle outlines, ArUco marker borders, or the box and label of the blobs of this color pattern. Does not affect detection or metadata.',
   contour_color:'Color of the outline drawn around the blobs of this color pattern on the result image. Does not affect detection or metadata.',
+  text_color:'Color of the "id=N" text drawn in the middle of each ArUco marker on the result image. Pick one that differs from the detection color so the text does not merge with the border. Does not affect detection or metadata.',
   mean:'Three values, one per input channel, subtracted from the pixel after scaling to 0–1: (pixel/255 − mean) / std. Must match the normalization used during training; 0, 0, 0 means no shift. Not used with the RKNN model on MTV3.',
   std:'Three non-zero values, one per input channel, by which the pixel is divided after subtracting the mean: (pixel/255 − mean) / std. Must match the normalization used during training; 1, 1, 1 means no scaling. Not used with the RKNN model on MTV3.'
 });
@@ -92,9 +93,9 @@ const ruHints={
   input_width:'Ширина входа нейросети в пикселях; кадр масштабируется с сохранением пропорций (letterbox). Должна совпадать с размером, под который экспортирована модель (640 для стандартной yolo11n.onnx): чтобы изменить размер, модель нужно экспортировать заново.',input_height:'Высота входа нейросети в пикселях. Должна совпадать с размером, под который экспортирована модель (640 для стандартной yolo11n.onnx).',
   confidence_threshold:'Минимальная уверенность класса (0…1), ниже которой объект отбрасывается до подавления дублей. Меняйте шагами по 0,05: больше — меньше ложных, меньше — меньше пропусков.',
   nms_threshold:'Порог IoU (пересечение/объединение, 0…1) для подавления пересекающихся рамок одного объекта. Уменьшите при дублирующихся рамках.',
-  max_objects:'Максимальное число объектов, выводимых за кадр.',
-  output_layout:'Расположение данных выходного тензора YOLO: channels_first ([1, атрибуты, рамки]) или channels_last ([1, рамки, атрибуты]). Должно соответствовать экспортированной модели.',
-  output_attributes:'Число значений на одну рамку в выходе YOLO: 4 координаты + классы (+1, если есть objectness).',
+  max_objects:'Сколько рамок YOLO остаётся в кадре после подавления пересекающихся рамок (NMS); остаются самые уверенные. Ограничивает и изображение «Результат детекции», и метаданные (UDP, USB, UART). Допустимо 1–100: большее значение сервер уменьшает до 100.',
+  output_layout:'Расположение данных выходного тензора YOLO: channels_first ([1, атрибуты, рамки]) или channels_last ([1, рамки, атрибуты]). Должно соответствовать экспортированной модели. Используется только с моделью RKNN на MTV3; на хосте и CM5 (модель ONNX) расположение определяется по самой модели, поле не используется.',
+  output_attributes:'Число значений на одну рамку в выходе YOLO: 4 координаты + классы (+1, если есть objectness, + коэффициенты масок у YOLO-seg). Используется только с моделью RKNN на MTV3: по нему выходной тензор делится на рамки, и неверное значение искажает детекции. На хосте и CM5 (модель ONNX) число берётся из самой модели, поле не используется.',
   output_has_objectness:'Включите для выходов в стиле YOLOv5 с отдельной оценкой objectness перед оценками классов.',
   processing_mode:'Активный алгоритм обработки; удобнее переключать кнопками над параметрами.',
   ui_language:'Язык веб-интерфейса; на распознавание не влияет.',
@@ -138,6 +139,7 @@ const ruHints={
   resize_size:'Короткая сторона после масштабирования и до центральной обрезки.',center_crop:'Вырезать центральный квадрат вместо растяжения области до размера входа.',swap_rb:'Поменять местами красный и синий каналы перед инференсом.',
   draw_color:'Цвет, которым найденное рисуется на изображении «Результат детекции»: линии, окружности, рамки ArUco-маркеров либо рамка и подпись областей этого цветового шаблона. На распознавание и метаданные не влияет.',
   contour_color:'Цвет контура, которым обводятся области этого цветового шаблона на изображении «Результат детекции». На распознавание и метаданные не влияет.',
+  text_color:'Цвет подписи «id=N» в середине каждого ArUco-маркера на изображении «Результат детекции». Выберите цвет, отличный от цвета детекции, чтобы подпись не сливалась с рамкой. На распознавание и метаданные не влияет.',
   mean:'Три значения, по одному на канал входа: вычитаются из пикселя после приведения к диапазону 0–1: (пиксель/255 − среднее) / отклонение. Должны совпадать с нормализацией при обучении; 0, 0, 0 — без сдвига. С моделью RKNN на MTV3 не используется.',
   std:'Три ненулевых значения, по одному на канал входа: на них делится пиксель после вычитания среднего: (пиксель/255 − среднее) / отклонение. Должны совпадать с нормализацией при обучении; 1, 1, 1 — без масштабирования. С моделью RKNN на MTV3 не используется.'
 };
@@ -221,7 +223,7 @@ const paramSteps={
   min_radius:[1,0,100000],max_radius:[1,0,100000],hough_param1:[1,1,100000],hough_param2:[1,1,100000],distance:[1,1,100000],
   min_area:[1,0],max_area:[1,0],min_width:[1,0],min_height:[1,0],min_vertices:[1,0],max_vertices:[1,0],
   marker_length:[0.001,0],exposure_ev:[0.1,-10,10],contrast:[0.05,0,100],brightness:[1,-255,255],
-  weight:[1,0,255],max_composite_objects:[1,1,5],max_objects:[1,0,10000],max_regions:[1,1,1000],
+  weight:[1,0,255],max_composite_objects:[1,1,5],max_objects:[1,1,100],max_regions:[1,1,1000],
   jpeg_quality:[1,1,100],max_fps:[1,1],max_width:[1,1],packet_size:[1,1],port:[1,1,65535],baud:[1,1],push_interval_ms:[1,1],
   input_width:[1,32,4096],input_height:[1,32,4096],input_size:[1,8,2048],resize_size:[1,8,4096],epochs:[1,1],image_size:[1,1],
   // критерии связанных объектов: min/max/goal зависят от родителя (см. fieldMeta)
@@ -244,7 +246,10 @@ function fieldMeta(key,path,value){
   if(typeof value!=='number')return{};
   const parent=path.length>=2?path[path.length-2]:undefined;
   const criterion=['min','max','goal'].includes(key);
-  const spec=paramSteps[key]||(criterion&&parent==='size'?sizeSpec(path):null)||(criterion&&parentSteps[parent])||null;
+  // max_objects: в пакете бинарного UART не больше 20 объектов (binary_uart_protocol.hpp),
+  // у детектора YOLO — не больше 100 (yolo_processor.cpp, rknn_yolo_processor.cpp).
+  const own=key==='max_objects'&&path[0]==='transports'?[1,1,20]:null;
+  const spec=own||paramSteps[key]||(criterion&&parent==='size'?sizeSpec(path):null)||(criterion&&parentSteps[parent])||null;
   const meta={step:spec?spec[0]:decimalStep(value)};
   if(spec&&spec.length>1)meta.min=spec[1];
   if(spec&&spec.length>2)meta.max=spec[2];

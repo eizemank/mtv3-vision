@@ -28,13 +28,20 @@
 class TrainingService
 {
 public:
-    /// Изменить config.json на диске и применить к живому конвейеру; "" = успех
+    /// Изменить действующую конфигурацию, применить к живому конвейеру и
+    /// сохранить в config.json; "" = успех
     using ConfigEditor =
         std::function<std::string(const std::function<void(nlohmann::json&)>&)>;
 
-    /// board: "mtv3" | "cm5" | "host"
+    /// Конфигурация, с которой сейчас работает конвейер. После «Применить» она
+    /// отличается от config.json на диске, пока её не сохранят.
+    using ConfigSource = std::function<nlohmann::json()>;
+
+    /// board: "mtv3" | "cm5" | "host". Без liveConfig активная модель
+    /// определяется по config.json на диске.
     TrainingService(const nlohmann::json& config, std::string configPath,
-                    std::string board, ConfigEditor editConfig);
+                    std::string board, ConfigEditor editConfig,
+                    ConfigSource liveConfig = {});
     ~TrainingService();
 
     TrainingService(const TrainingService&) = delete;
@@ -106,6 +113,7 @@ private:
     std::filesystem::path configDirectory_;
     std::string board_;
     ConfigEditor editConfig_;
+    ConfigSource liveConfig_;
 
     std::mutex mutex_;                   // хранилище и состояние запусков
     std::shared_ptr<ActiveJob> active_;

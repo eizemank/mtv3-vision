@@ -104,6 +104,13 @@ if(MTV3_BOARD)
     endif()
     target_include_directories(mainCV PRIVATE ${RKNN_SYSROOT}/usr/include/rknn)
     target_link_libraries(mainCV PRIVATE ${RKNN_SYSROOT}/usr/lib/librknn_api.so dl)
+    # Аппаратный JPEG веб-превью: librga (масштаб + BGR->NV12) и librockchip_mpp
+    # (VEPU2). MPP на плате лежит в разделе oem, отсюда rpath.
+    target_include_directories(mainCV PRIVATE ${RKNN_SYSROOT}/usr/include)
+    target_link_libraries(mainCV PRIVATE
+        ${RKNN_SYSROOT}/usr/lib/librockchip_mpp.so ${RKNN_SYSROOT}/usr/lib/librga.so)
+    set_target_properties(mainCV PROPERTIES
+        BUILD_RPATH "/oem/usr/lib" INSTALL_RPATH "/oem/usr/lib")
 endif()
 
 target_link_libraries(mainCV PRIVATE ${OpenCV_LIBS}
