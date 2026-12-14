@@ -15,6 +15,8 @@
 #include "processing/classifier_processor.hpp"
 #ifdef MTV3_BOARD
 #include "processing/rknn_yolo_processor.hpp"
+#include "processing/rknn_ssd_processor.hpp"
+#include <filesystem>
 #else
 #include "processing/yolo_processor.hpp"
 #endif
@@ -81,6 +83,8 @@ std::unique_ptr<IFrameProcessor> ProcessingFactory::createProcessor(const nlohma
         case ProcessingType::ObjectDetection:
         {
             YoloParams params = rawConfig.value("object_detection", nlohmann::json::object()).get<YoloParams>();
+            if (std::filesystem::path(params.modelRknn).filename() == "ssd_inception_v2_rv1109_rv1126.rknn")
+                return makeRknnSsdProcessor(params);
             return std::make_unique<RknnYoloProcessor>(params);
         }
 #else

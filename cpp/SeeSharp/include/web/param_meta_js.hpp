@@ -4,6 +4,9 @@
 // функции modes; чистые функции проверяет tests/param_meta.test.cjs
 // (извлекает блок PARAMJS и гоняет в node:vm).
 R"PARAMJS(
+labels.color_preset='Color preset';
+ruLabels.color_preset='Цветовой профиль';
+hints.color_preset='Changes camera colors before detection and in both previews.';
 // Подписи секций classification и training.
 Object.assign(labels,{region_mode:'Classification region: whole | roi | blob',roi:'ROI [x, y, w, h], frame fractions',blob_pattern_ids:'Blob pattern IDs for regions (empty = all)',crop_padding:'Region padding, fraction of box size',max_regions:'Maximum classified regions per frame',score_threshold:'Score threshold, 0–1',input_size:'Neural network input size, px',model_rknn:'RKNN model path (MTV3)',resize_size:'Resize before center crop, px',center_crop:'Center crop instead of stretch',swap_rb:'Swap R and B channels',draw_color:'Detection color',contour_color:'Contour color',text_color:'Marker ID text color',mean:'Normalization mean per channel',std:'Normalization standard deviation per channel',
   datasets_root:'Training projects directory',python:'Python interpreter for training',trainer_script:'Training script',server_url:'Training server URL'});
@@ -40,6 +43,7 @@ Object.assign(hints,{
 
 // Русские подсказки: что это за параметр, на что влияет и как его менять.
 const ruHints={
+  color_preset:'Изменяет цвета кадра до детекции и в обоих окнах видео.',
   min_radius:'Наименьший радиус окружности в пикселях, который принимает детектор. Поставьте чуть меньше самого маленького ожидаемого круга.',
   max_radius:'Наибольший радиус окружности в пикселях. Поставьте чуть больше самого большого ожидаемого круга: узкий диапазон радиусов работает быстрее и даёт меньше ложных кругов.',
   distance:'Минимальное расстояние между центрами двух найденных окружностей в пикселях. Увеличьте, если один круг находится несколько раз.',
@@ -241,6 +245,10 @@ function decimalStep(value){
 }
 // Описание поля формы: {options} для списка, {step,min,max} для числа.
 function fieldMeta(key,path,value){
+  if(key==='color_preset')return{options:[
+    ['natural','Natural','Естественный'],['warm','Warm','Тёплый'],['cool','Cool','Холодный'],
+    ['grayscale','Grayscale','Чёрно-белый'],['sepia','Sepia','Сепия'],['negative','Negative','Негатив']
+  ].map(([value,en,ru])=>[value,language==='ru'?ru:en])};
   if(key==='processing_mode')return{options:modes.map(m=>[m,(modeNames[language]||modeNames.en)[m]||m])};
   if(paramOptions[key])return{options:paramOptions[key].map(o=>Array.isArray(o)?o:[o,String(o)])};
   if(typeof value!=='number')return{};

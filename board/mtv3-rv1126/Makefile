@@ -53,6 +53,17 @@ mtv3_rga_rknn: mtv3_rga_rknn.c
 	$(CC) $(CFLAGS) -I$(RKNN_SYS)/usr/include/rknn \
 		-o $@ $< -lrga $(RKNN_SYS)/usr/lib/librknn_api.so -lpthread -ldl $(LDLIBS)
 
+# Use the rknn_api demo model. The rkmedia example has a different binary
+# under the same name.
+SSD_DEMO ?= $(SDK)/external/rknpu/rknn/rknn_api/examples/rknn_ssd_demo/model
+SSD_DIR ?= ../../common/models/ssd
+.PHONY: ssd-assets
+ssd-assets:
+	mkdir -p "$(SSD_DIR)"
+	cd "$(SSD_DEMO)" && test -s ssd_inception_v2_rv1109_rv1126.rknn
+	install -m 0644 "$(SSD_DEMO)/ssd_inception_v2_rv1109_rv1126.rknn" \
+		"$(SSD_DEMO)/box_priors.txt" "$(SSD_DEMO)/coco_labels_list.txt" "$(SSD_DIR)/"
+
 .PHONY: yolo-download yolo-rknn classifier-download classifier-rknn models-rknn
 yolo-download:
 	sh ./download_yolo11n.sh $(YOLO_DIR)

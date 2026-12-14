@@ -90,3 +90,36 @@ rowContext.fieldHint=()=>'';
 row=fieldRow('debug_mode',true,['general_params','debug_mode']);caption=row.children[0].children[0];
 assert.equal(caption.className,undefined);assert.equal(caption.title,undefined);assert.equal(row.children[1].title,'JSON key: debug_mode');
 console.log('fieldRow tests: PASS');
+
+// Older boards omit camera fields. Exercise the same defaults and controls
+// used by the General Parameters tab without a browser dependency.
+const panelSource=main.slice(main.indexOf('const cameraDefaults='),main.indexOf('function render(){'));
+const normalizeSource=main.slice(main.indexOf('function normalizeConfig('),main.indexOf('function load(){fetch'));
+rowContext.classColorSections={};
+rowContext.drawColorDefaults={};
+const {normalizeConfig,renderCameraControls}=vm.runInContext(
+  panelSource+normalizeSource+';({normalizeConfig,renderCameraControls})',rowContext);
+const old=normalizeConfig({general_params:{debug_mode:true}}).general_params;
+eq(old,{brightness:0,contrast:1,color_preset:'natural',debug_mode:true});
+const adjusted=normalizeConfig({general_params:{brightness:12,contrast:1.2,color_preset:'warm'}}).general_params;
+const makeElement=rowContext.el;
+rowContext.el=(tag,cls)=>Object.assign(makeElement(tag,cls),{
+  querySelector(selector){return this.children.find(e=>selector==='label'?e.tagName==='label':e.dataset.path);},
+  insertBefore(child,next){this.children.splice(this.children.indexOf(next),0,child);},
+  setAttribute(name,value){this[name]=value;}
+});
+const panel=fakeElement('div');
+renderCameraControls(panel,adjusted);
+const [,brightness,contrast,presets,,reset]=panel.children[0].children;
+const [,slider,number]=brightness.children;
+assert.equal(slider.type,'range');
+assert.equal(number.value,12);
+slider.value='42';slider.oninput();assert.equal(number.value,'42');
+number.value='-5';number.oninput();assert.equal(slider.value,'-5');
+const select=presets.children[1];
+eq(select.children.map(o=>o.value),['natural','warm','cool','grayscale','sepia','negative']);
+assert.equal(select.children[1].selected,true);
+reset.onclick();
+assert.equal(+number.value,0);assert.equal(+contrast.children[2].value,1);
+assert.equal(select.value,'natural');
+console.log('camera controls: PASS');

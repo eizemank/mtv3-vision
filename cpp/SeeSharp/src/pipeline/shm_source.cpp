@@ -10,6 +10,8 @@
 #include <thread>
 
 #include <opencv2/imgproc.hpp>
+#include "platform/rga_bgr.hpp"
+#include "platform/lens_focus.hpp"
 
 namespace
 {
@@ -112,7 +114,10 @@ bool ShmSource::read(cv::Mat& bgr)
         if (hdr_->seq - seq < hdr_->nslot - 1)      // слот не перезаписали
         {
             lastSeq_ = seq;
-            cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
+            lensFocus().onFrame(nv12.rowRange(0, h));
+            static thread_local RgaBgr converter;
+            if (!converter.convert(nv12, bgr, {w, h}))
+                cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
             return true;
         }
     }

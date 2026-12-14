@@ -14,16 +14,97 @@ DAEMON_ARGS="--shm --ccm auto -s 108 --hz 50 -w $CV_W -h $CV_H"
 APP_DIR=/opt/seesharp
 LOG=/tmp/mtv3
 
+leds_off() {
+    for led in /sys/class/leds/mtv3:blue /sys/class/leds/mtv3:red /sys/class/leds/mtv3:green; do
+        [ -d "$led" ] || continue
+        echo none > "$led/trigger"
+        echo 0 > "$led/brightness"
+    done
+}
+
+# Older MTV3 device trees assign green to E20 (GPIO96). LED1 is wired
+# to E19 (GPIO97). Use sysfs only while the driver owns the wrong line.
+legacy_green() {
+    grep -q 'gpio-96 .*mtv3:green' /sys/kernel/debug/gpio 2>/dev/null &&
+        grep -qx gpio3 /sys/class/gpio/gpiochip96/label
+}
+
+legacy_pulse() {
+    pin=/sys/class/gpio/gpio97
+    echo 97 > /sys/class/gpio/export || return 1
+    trap 'echo 0 > "$pin/value"; echo 97 > /sys/class/gpio/unexport' EXIT
+    trap 'exit 0' TERM INT
+    echo low > "$pin/direction" || return 1
+    while true; do
+        echo 1 > "$pin/value" || return 1
+        usleep 200000
+        echo 0 > "$pin/value" || return 1
+        # wait is interruptible so a service restart releases GPIO97 promptly.
+        usleep 3800000 &
+        wait $!
+    done
+}
+
+green_heartbeat() {
+    green=/sys/class/leds/mtv3:green
+    [ -d "$green" ] || return 0
+    if legacy_green; then
+        legacy_pulse 2>>"$LOG.init.log" &
+        pulse_pid=$!
+        return
+    fi
+    # One short pulse per four seconds, independent of CPU load.
+    echo timer > "$green/trigger" &&
+        echo 200 > "$green/delay_on" &&
+        echo 3800 > "$green/delay_off" ||
+        echo "green LED timer unavailable" >> "$LOG.init.log"
+}
+
+stop_heartbeat() {
+    if [ -n "$pulse_pid" ]; then
+        kill "$pulse_pid" 2>/dev/null
+        wait "$pulse_pid" 2>/dev/null
+        pulse_pid=
+    fi
+    leds_off
+}
+
 respawn() { # $1=имя  $2...=команда
     n=$1; shift
+    [ "$n" != app ] || trap 'stop_heartbeat; exit 0' TERM INT
     while true; do
+        [ "$n" != app ] || green_heartbeat
         "$@" >>"$LOG.$n.log" 2>&1
-        echo "$(date) $n exited ($?), respawn in 2s" >>"$LOG.$n.log"
+        status=$?
+        [ "$n" != app ] || stop_heartbeat
+        echo "$(date) $n exited ($status), respawn in 2s" >>"$LOG.$n.log"
         sleep 2
     done
 }
 
+# YDS OV13850-L55B V2.2 pin 6: release both DW9714P shutdown lines
+# before mainCV sends focus commands. GPIO1_D6 controls the live image
+# on the dual-camera MTV3 even though GPIO1_D7 affects I2C readback.
+# Avoid a low pulse on restart because a rising edge resets the DAC.
+enable_vcm_line() {
+    grep -qx gpio1 /sys/class/gpio/gpiochip32/label || return 1
+    if [ ! -d "/sys/class/gpio/gpio$1" ]; then
+        echo "$1" > /sys/class/gpio/export || return 1
+    fi
+    echo high > "/sys/class/gpio/gpio$1/direction" || return 1
+    grep -qx 1 "/sys/class/gpio/gpio$1/value"
+}
+
+enable_vcm() {
+    for line in 62 63; do
+        enable_vcm_line "$line" ||
+            echo "Lens enable failed (GPIO$line)" >&2
+    done
+    usleep 10000
+}
+
 start() {
+    leds_off
     # штатный UVC/aiq-стек не должен трогать камеру
     killall ispserver aiserver uvc_app rkisp_demo 2>/dev/null
 
@@ -41,6 +122,7 @@ start() {
     fi
 
     init_mp.sh $SENSOR_W $SENSOR_H >"$LOG.init.log" 2>&1
+    enable_vcm 2>>"$LOG.init.log"
 
     respawn cam /usr/bin/mtv3_cam_daemon $DAEMON_ARGS &
     echo $! > /var/run/mtv3_cam.pid
@@ -52,6 +134,7 @@ start() {
 }
 
 stop() {
+    leds_off
     for p in /var/run/mtv3_app.pid /var/run/mtv3_cam.pid; do
         [ -f $p ] && kill "$(cat $p)" 2>/dev/null && rm -f $p
     done

@@ -180,6 +180,10 @@ inline void from_json(const nlohmann::json& j, GeneralParams& p)
     p.exposureEv = j.value("exposure_ev", 0.0);
     p.contrast = j.value("contrast", 1.0);
     p.brightness = j.value("brightness", 0.0);
+    p.colorPreset = j.value("color_preset", "natural");
+    if (p.colorPreset != "natural" && p.colorPreset != "warm" && p.colorPreset != "cool" &&
+        p.colorPreset != "grayscale" && p.colorPreset != "sepia" && p.colorPreset != "negative")
+        throw std::invalid_argument("Unknown general_params.color_preset: " + p.colorPreset);
     const auto whiteBalance = j.value(
         "white_balance_bgr", std::vector<double>{1.0, 1.0, 1.0});
     if (whiteBalance.size() != 3)

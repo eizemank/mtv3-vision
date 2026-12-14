@@ -56,6 +56,7 @@ if(NOT MTV3_BOARD)
     list(REMOVE_ITEM SRC_FILES
         ${CMAKE_SOURCE_DIR}/src/pipeline/shm_source.cpp
         ${CMAKE_SOURCE_DIR}/src/nn/rknn_classifier.cpp
+        ${CMAKE_SOURCE_DIR}/src/processing/rknn_ssd_processor.cpp
         ${CMAKE_SOURCE_DIR}/src/processing/rknn_yolo_processor.cpp)
 else()
     list(REMOVE_ITEM SRC_FILES
@@ -97,6 +98,15 @@ add_executable(mainCV ${SRC_FILES})
 
 if(MTV3_BOARD)
     target_compile_definitions(mainCV PRIVATE MTV3_BOARD)
+    set_source_files_properties(src/processing/rknn_ssd_processor.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+    add_executable(mtv3_ssd_smoke EXCLUDE_FROM_ALL
+        tests/mtv3_ssd_smoke.cpp src/processing/rknn_ssd_processor.cpp)
+    target_compile_definitions(mtv3_ssd_smoke PRIVATE MTV3_BOARD)
+    target_include_directories(mtv3_ssd_smoke PRIVATE
+        ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party
+        ${OpenCV_INCLUDE_DIRS} ${RKNN_SYSROOT}/usr/include/rknn)
+    target_link_libraries(mtv3_ssd_smoke PRIVATE
+        ${OpenCV_LIBS} rknn_api rga dl stdc++fs)
     # librknn_api из свежесобранного rknpu-дерева buildroot
     # (RKNN_SYSROOT задаёт toolchain-rv1126.cmake, можно переопределить -D)
     if(NOT DEFINED RKNN_SYSROOT)

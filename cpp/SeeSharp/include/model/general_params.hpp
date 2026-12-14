@@ -1,6 +1,7 @@
 #pragma once
 
 #include "model/common_config.hpp"
+#include <string>
 
 struct GeneralParams
 {
@@ -13,4 +14,5 @@ struct GeneralParams
     double whiteBalanceBlue = 1.0;
     double whiteBalanceGreen = 1.0;
     double whiteBalanceRed = 1.0;
+    std::string colorPreset = "natural";
 };

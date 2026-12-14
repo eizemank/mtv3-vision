@@ -56,6 +56,7 @@
 
 #ifdef MTV3_BOARD
 #include "pipeline/shm_source.hpp"
+#include "platform/lens_focus.hpp"
 #elif defined(HOST_WEB_UI)
 #ifdef HOST_CAMERA_SOURCE
 #include "pipeline/camera_source.hpp"
@@ -436,6 +437,10 @@ button.selecting{background:#075b75;border-color:#28b4ff}
 textarea{width:100%;height:320px;background:#181818;color:#9e9;font-family:monospace;font-size:12px}
 img{max-width:100%;border:1px solid #444}.streams{display:grid;grid-template-columns:1fr;gap:8px}.streams h4{margin:4px}.streams>div{min-width:0}.streams img{box-sizing:border-box;width:auto;height:auto;max-height:max(120px,calc((100vh - 170px)/2))}#st{margin-left:10px;color:#fb0}
 .selectFrame{position:relative;display:inline-block;max-width:100%}.selectFrame img{display:block}.selectFrame canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
+.selectFrame{overflow:hidden}.selectFrame img{cursor:crosshair}
+.focusMark{position:absolute;pointer-events:none;transform:translate(-50%,-50%);width:20%;height:20%;box-sizing:border-box;border:2px solid #ffc34d;box-shadow:0 0 0 1px #1119}
+.focusMark[data-state=locked]{border-color:#6bf498}.focusMark[data-state=low_contrast]{border-color:#ff8768}
+#focusHint{display:block;color:#bbb;margin:3px 0}#focusHint[hidden],.noVideo #focusHint,.noVideo .focusMark{display:none}
 .noVideo img,.noVideo canvas{display:none}.noVideoNote{display:none;padding:18px 8px;border:1px dashed #444;color:#888;font-size:13px}.noVideo .noVideoNote{display:block}
 #previewOff{display:none;margin:4px 0 10px;color:#888;font-size:13px}
 .row.classColorRow{flex-wrap:wrap;gap:6px 10px}.row.classColorRow label{flex:initial;display:flex;align-items:center;gap:4px}
@@ -452,6 +457,11 @@ details details>summary{font-weight:normal;color:#9bd}
 .blobColorRow{flex-wrap:wrap}.blobColorEditor{flex:1 0 100%;display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px;box-sizing:border-box;background:#202020}
 .blobColorEditor label{flex:initial;display:flex;align-items:center;gap:4px}.blobColorEditor input[type=number]{width:70px}.blobColorEditor canvas{width:180px;height:180px;touch-action:none;cursor:crosshair}.blobColorEditor select{background:#222;color:#eee;padding:5px}.blobColorBounds{flex-basis:100%;display:grid;gap:6px}.blobColorChannels{display:flex;flex-wrap:wrap;gap:8px}.blobColorEditor .hint{flex-basis:100%;color:#aaa}
 .row input:focus{border-color:#7a7;outline:none}
+.cameraControls .row{flex-wrap:wrap;padding:5px 0}
+.cameraControls .row label{flex:0 0 160px}
+.cameraControls .row input[type=number]{width:68px}
+.cameraControls input[type=range]{flex:1;min-width:110px;max-width:320px;accent-color:#86c98b}
+.cameraControls .hint{color:#bbb;display:block;margin:6px 0}
 .hint{color:#666;font-size:12px}
 .linkedEditor{border:1px solid #475847;background:#141a14;padding:10px;margin:8px 0}
 .linkedEditor h4{margin:4px 0 8px;color:#bdb}.linkedGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:6px}
@@ -526,6 +536,7 @@ details details>summary{font-weight:normal;color:#9bd}
 <aside class="side">
 <div id="previewOff">Web preview is disabled</div>
 <div class="streams" id="streams"><div id="srcCell" class="noVideo"><h4 id="sourceTitle">Source</h4><div class="selectFrame"><img id="src" alt=""><canvas id="selection"></canvas></div><div class="noVideoNote">No video</div>
+<span class="hint" id="focusHint" hidden></span>
 <div class="blobSampler" id="blobSampler"><span id="blobPatternLabel">Blob pattern index</span><input id="blobPattern" type="number" min="0" value="0">
 <button id="configureBlobButton" onclick="configureBlobFromSelection()">Configure blob from selected contour</button>
 <span class="hint" id="blobSelectionHint">Hold the pointer and trace the object contour</span></div></div>
@@ -900,6 +911,36 @@ function buildForm(obj,path,parent,open){
     }else parent.appendChild(fieldRow(k,v,p));
   }
 }
+const cameraDefaults={brightness:0,contrast:1,color_preset:'natural'};
+function renderCameraControls(parent,params){
+  const box=el('section','linkedEditor cameraControls'),title=el('h4');
+  title.textContent=t2('Настройки камеры','Camera settings');
+  box.appendChild(title);
+  const controls={};
+  for(const key of Object.keys(cameraDefaults)){
+    const row=fieldRow(key,params[key],['general_params',key]);
+    const input=row.querySelector('[data-path]'),label=row.querySelector('label');
+    input.id='camera-'+key;label.htmlFor=input.id;
+    if(input.type==='number'){
+      const slider=el('input');slider.type='range';slider.min=input.min;
+      slider.max=key==='contrast'?3:input.max;slider.step=input.step;slider.value=input.value;
+      slider.setAttribute('aria-label',label.textContent);
+      slider.oninput=()=>{input.value=slider.value;};
+      input.oninput=()=>{slider.value=input.value;};
+      row.insertBefore(slider,input);
+    }
+    controls[key]=input;
+    box.appendChild(row);
+  }
+  const reset=el('button'),note=el('span','hint');
+  reset.type='button';reset.textContent=t2('Сбросить настройки камеры','Reset camera settings');
+  reset.onclick=()=>{for(const [key,value] of Object.entries(cameraDefaults)){
+    const input=controls[key];input.value=value;if(input.oninput)input.oninput();
+  }};
+  note.textContent=t2('«Применить» меняет видео и вход детектора. «Сохранить» сохраняет настройки после перезапуска.',
+    'Apply updates both previews and the detector input. Save keeps the settings after restart.');
+  box.appendChild(note);box.appendChild(reset);parent.appendChild(box);
+}
 function render(){
   normalizeConfig(cfgObj);
   const rawMode=document.getElementById('raw').checked;
@@ -913,7 +954,13 @@ function render(){
   if(paramTab==='detector'&&cur==='blob_detection'&&!showAll)renderLinkedBlobEditor(f);
   if(paramTab==='detector'&&stockModels[cur]&&cfgObj[cur]&&!showAll)renderStockModelButton(f,cur);
   const sub={};
-  if(paramTab==='general')sub.general_params=cfgObj.general_params;
+  if(paramTab==='general'){
+    renderCameraControls(f,cfgObj.general_params);
+    renderFocusControls(f);
+    sub.general_params={...cfgObj.general_params};
+    if(platformBoard==='mtv3')delete sub.general_params.focus;
+    for(const key of Object.keys(cameraDefaults))delete sub.general_params[key];
+  }
   else if(paramTab==='uart'){
     const info=el('div','linkedEditor');info.textContent=language==='ru'?'Облегчённый бинарный UART: AA 55 | длина данных (uint16 LE) | ID сообщения | данные | CRC-16/CCITT | 55. Пакеты детекции отправляются автоматически после обработки каждого кадра.':'Lightweight binary UART: AA 55 | payload length (uint16 LE) | message ID | payload | CRC-16/CCITT | 55. Detection packets are sent automatically after each processed frame.';f.appendChild(info);
     sub.transports={uart_binary:((cfgObj.transports||{}).uart_binary||{})};
@@ -941,6 +988,7 @@ function collect(){
 // появления параметра, его нет: подставляется прежний цвет, чтобы поле было в форме.
 const drawColorDefaults={line_detection:'#ffffff',circle_detection:'#00ff00',aruco_detection:'#00ff00'};
 function normalizeConfig(config){
+  config.general_params=Object.assign({},cameraDefaults,config.general_params);
   Object.entries(classColorSections).forEach(([section,keys])=>{const s=(config||{})[section];if(!s||typeof s!=='object')return;
     if(!Array.isArray(s.class_colors))s.class_colors=[];
     s.class_colors.forEach(entry=>{if(entry.class===undefined)entry.class='';entry.class=String(entry.class);
@@ -979,6 +1027,9 @@ function current(){
 // поставляется устройство (см. stockModels), и сразу применяет их. В файл
 // конфигурации они попадают только по «Сохранить»; «Откатить» возвращает прежние.
 let platformBoard='host';
+)HTML"
+#include "web/focus_js.hpp"
+R"HTML(
 function restoreStockModel(section){
   cfgObj=collect();Object.assign(cfgObj[section],stockModels[section](platformBoard));render();send('/apply');
 }
@@ -989,6 +1040,22 @@ function renderStockModelButton(parent,section){
   button.onclick=()=>restoreStockModel(section);
   note.textContent=' '+(section==='object_detection'?'yolo11n (COCO)':'SqueezeNet 1.1 (ImageNet)');
   box.appendChild(button);box.appendChild(note);parent.appendChild(box);
+  if(section==='object_detection'){
+    const ssd=el('button');
+    ssd.id='applySsd';ssd.hidden=platformBoard!=='mtv3';
+    ssd.textContent=t2('Применить SSD Inception V2','Apply SSD Inception V2');
+    ssd.title=t2('Вход 300×300, COCO. Для сохранения нажмите «Сохранить».','300×300 COCO detector. Press Save to keep the change.');
+    ssd.onclick=()=>{
+      cfgObj=collect();
+      Object.assign(cfgObj[section],{
+        model_rknn:'/opt/seesharp/ssd/ssd_inception_v2_rv1109_rv1126.rknn',
+        class_names_file:'/opt/seesharp/ssd/coco_labels_list.txt',class_names:[],
+        input_width:300,input_height:300,mask_coefficients:0
+      });
+      render();send('/apply');
+    };
+    box.appendChild(ssd);
+  }
 }
 function send(ep){
   const o=current(); if(!o)return;
@@ -1014,12 +1081,13 @@ function adminPost(body){fetch('/admin',{method:'POST',headers:admHeaders(),body
 function adminNetwork(){try{adminPost(JSON.parse(admNet.value));}catch(e){adminShow(e.message);}}
 // Администрирование есть только на модуле (MTV3/CM5): в хостовой сборке панель
 // скрыта, а при выключенном терминале его кнопка недоступна.
-function adminInfo(){fetch('/admin/info',{cache:'no-store'}).then(r=>r.json()).then(info=>{platformBoard=info.board||'host';
+function adminInfo(){return fetch('/admin/info',{cache:'no-store'}).then(r=>r.json()).then(info=>{platformBoard=info.board||'host';
+  if(platformBoard==='mtv3')requestFocus();
+  const ssd=document.getElementById('applySsd');if(ssd)ssd.hidden=platformBoard!=='mtv3';
   document.getElementById('adminPanel').hidden=!info.available;
   document.getElementById('admCmd').disabled=document.getElementById('admRun').disabled=!info.terminal_enabled;
   document.getElementById('admTerminalOff').hidden=!!info.terminal_enabled;}).catch(()=>{});}
-adminInfo();
-load();
+adminInfo().then(load);
 pollBlobDiagnostics();
 </script></body></html>)HTML";
 
@@ -1219,6 +1287,33 @@ static void controlServer(int port)
         char mode[64] = {0};
         bool isApply = req.compare(0, 12, "POST /apply ") == 0;
         bool isSave = req.compare(0, 13, "POST /config ") == 0;
+
+#ifdef MTV3_BOARD
+        if (req.rfind("GET /focus ", 0) == 0 || req.rfind("POST /focus ", 0) == 0)
+        {
+            try
+            {
+                if (req[0] == 'P')
+                {
+                    if (bodyStart == std::string::npos || contentLen > 1024)
+                        throw std::invalid_argument("Invalid focus request");
+                    const auto settings = FocusSettings::parse(
+                        nlohmann::json::parse(req.substr(bodyStart, contentLen)));
+                    std::lock_guard<std::mutex> lock(gLiveConfigMutex);
+                    auto& general = gLiveConfig["general_params"];
+                    lensFocus().configure(settings, general.value("camera_rotation", 0), true);
+                    general["focus"] = settings.json();
+                }
+                sendResp(c, "application/json", lensFocus().status().dump());
+            }
+            catch (const std::exception& e)
+            {
+                sendReply(c, 400, "application/json", nlohmann::json{{"error", e.what()}}.dump());
+            }
+            platform::socketClose(c);
+            return;
+        }
+#endif
 
         // Страница спрашивает, есть ли администрирование и включён ли терминал
         if (req.compare(0, 16, "GET /admin/info ") == 0)
@@ -1718,6 +1813,11 @@ int main(int argc, char** argv)
         // конвейер запущен с конфигом из файла; дальше его меняет только gApply
         std::lock_guard<std::mutex> lock(gLiveConfigMutex);
         gLiveConfig = reader.getRawConfig();
+#ifdef MTV3_BOARD
+        const auto& general = gLiveConfig.at("general_params");
+        lensFocus().configure(FocusSettings::parse(general.value("focus", nlohmann::json::object())),
+                              general.value("camera_rotation", 0));
+#endif
     }
     gDiagnostics = [&manager] { return manager.diagnostics(); };
     // применение конфига из веб-интерфейса (проверка боем: ошибка -> текст,
@@ -1725,10 +1825,17 @@ int main(int argc, char** argv)
     gApply = [&manager](const nlohmann::json& j) -> std::string {
         try
         {
+#ifdef MTV3_BOARD
+            const auto& general = j.at("general_params");
+            const auto focus = FocusSettings::parse(general.value("focus", nlohmann::json::object()));
+#endif
             manager.reconfigure(runtimeConfig(j));
             {
                 std::lock_guard<std::mutex> lock(gLiveConfigMutex);
                 gLiveConfig = j;
+#ifdef MTV3_BOARD
+                lensFocus().configure(focus, general.value("camera_rotation", 0));
+#endif
             }
             configurePreview(j);
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)

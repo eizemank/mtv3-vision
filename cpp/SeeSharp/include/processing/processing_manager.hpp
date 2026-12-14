@@ -7,6 +7,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include "processing/processing_factory.hpp"
+#include "processing/camera_correction.hpp"
 #include "model/blob_meta_data.hpp"
 #include "model/automapper.hpp"
 #include "model/general_params.hpp"
@@ -20,7 +21,7 @@ public:
             config, ConfigKeys::GENERAL_PARAMS_CONFIG_ID);
         processingType_ = params.processingType;
         cameraRotation_ = params.cameraRotation;
-        generalParams_ = params;
+        correction_ = CameraCorrection(params);
         frameProcessor_ = ProcessingFactory::createProcessor(config);
     }
 
@@ -31,11 +32,12 @@ public:
         GeneralParams params = Automapper::mapParams<GeneralParams>(
             config, ConfigKeys::GENERAL_PARAMS_CONFIG_ID);
         auto p = ProcessingFactory::createProcessor(config);  // вне лока
+        CameraCorrection correction(params);
         std::lock_guard<std::mutex> lock(m_);
         frameProcessor_ = std::move(p);
         processingType_ = params.processingType;
         cameraRotation_ = params.cameraRotation;
-        generalParams_ = params;
+        correction_ = std::move(correction);
     }
 
     /// @brief Process a frame and return the processed frame along with metadata
@@ -43,12 +45,12 @@ public:
     {
         std::shared_ptr<IFrameProcessor> processor;
         int cameraRotation;
-        GeneralParams generalParams;
+        CameraCorrection correction;
         {
             std::lock_guard<std::mutex> lock(m_);
             processor = frameProcessor_;
             cameraRotation = cameraRotation_;
-            generalParams = generalParams_;
+            correction = correction_;
         }
         if (cameraRotation == 90)
             cv::rotate(frame, frame, cv::ROTATE_90_CLOCKWISE);
@@ -56,25 +58,7 @@ public:
             cv::rotate(frame, frame, cv::ROTATE_180);
         else if (cameraRotation == 270)
             cv::rotate(frame, frame, cv::ROTATE_90_COUNTERCLOCKWISE);
-        if (generalParams.exposureEv != 0.0 || generalParams.contrast != 1.0 ||
-            generalParams.brightness != 0.0 ||
-            generalParams.whiteBalanceBlue != 1.0 ||
-            generalParams.whiteBalanceGreen != 1.0 ||
-            generalParams.whiteBalanceRed != 1.0)
-        {
-            cv::Mat corrected;
-            frame.convertTo(corrected, CV_32FC3);
-            std::vector<cv::Mat> channels;
-            cv::split(corrected, channels);
-            channels[0] *= generalParams.whiteBalanceBlue;
-            channels[1] *= generalParams.whiteBalanceGreen;
-            channels[2] *= generalParams.whiteBalanceRed;
-            cv::merge(channels, corrected);
-            const double exposureScale = std::pow(2.0, generalParams.exposureEv);
-            corrected.convertTo(frame, CV_8UC3,
-                                exposureScale * generalParams.contrast,
-                                generalParams.brightness);
-        }
+        correction.apply(frame);
         return processor->process(frame);
     }
 
@@ -99,6 +83,6 @@ private:
     std::shared_ptr<IFrameProcessor> frameProcessor_;
     ProcessingType processingType_ = ProcessingType::BlobDetection;
     int cameraRotation_ = 0;
-    GeneralParams generalParams_{false, ProcessingType::BlobDetection};
+    CameraCorrection correction_;
     std::mutex m_;
 };
