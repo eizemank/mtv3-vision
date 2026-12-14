@@ -24,8 +24,8 @@ int64_t nowMs()
 }
 } // namespace
 
-ShmSource::ShmSource(const char* path, int timeout_ms)
-    : timeoutMs_(timeout_ms)
+ShmSource::ShmSource(const char* path, int timeout_ms, bool driveFocus)
+    : timeoutMs_(timeout_ms), driveFocus_(driveFocus)
 {
     openWait(path);
 }
@@ -79,6 +79,16 @@ int ShmSource::height() const { return hdr_ ? (int)hdr_->h : 0; }
 
 bool ShmSource::read(cv::Mat& bgr)
 {
+    return readFrame(bgr, nullptr);
+}
+
+bool ShmSource::readLuma(cv::Mat& gray, uint32_t& publishedMs)
+{
+    return readFrame(gray, &publishedMs);
+}
+
+bool ShmSource::readFrame(cv::Mat& bgr, uint32_t* publishedMs)
+{
     if (!hdr_)
         return false;
 
@@ -100,21 +110,30 @@ bool ShmSource::read(cv::Mat& bgr)
         const uint32_t seq = hdr_->seq;
         const uint8_t* slot = data_ + (size_t)((seq - 1) % hdr_->nslot) * hdr_->slot_size;
 
-        cv::Mat nv12(h * 3 / 2, w, CV_8UC1);
+        const uint32_t published = hdr_->ts_ms;
+        const int rows = publishedMs ? h : h * 3 / 2;
+        cv::Mat nv12(rows, w, CV_8UC1);
         if (stride == w)
         {
-            std::memcpy(nv12.data, slot, (size_t)w * h * 3 / 2);
+            std::memcpy(nv12.data, slot, (size_t)w * rows);
         }
         else
         {
-            for (int r = 0; r < h * 3 / 2; ++r)
+            for (int r = 0; r < rows; ++r)
                 std::memcpy(nv12.ptr(r), slot + (size_t)r * stride, w);
         }
 
         if (hdr_->seq - seq < hdr_->nslot - 1)      // слот не перезаписали
         {
             lastSeq_ = seq;
-            lensFocus().onFrame(nv12.rowRange(0, h));
+            if (publishedMs)
+            {
+                bgr = nv12;
+                *publishedMs = published;
+                return true;
+            }
+            if (driveFocus_)
+                lensFocus().onFrame(nv12.rowRange(0, h));
             static thread_local RgaBgr converter;
             if (!converter.convert(nv12, bgr, {w, h}))
                 cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);

@@ -30,12 +30,16 @@ FocusSettings FocusSettings::parse(const nlohmann::json& j)
     const double x = j.value("x", .5), y = j.value("y", .5);
     if (!(code >= 0 && code <= limit && x >= 0 && x <= 1 && y >= 0 && y <= 1))
         throw std::invalid_argument("focus position must be 0..800 and x,y must be 0..1");
-    return {mode == "auto", static_cast<int>(code), x, y};
+    if (j.contains("camera") && (!j.at("camera").is_number_integer() ||
+        (j.at("camera") != 0 && j.at("camera") != 1)))
+        throw std::invalid_argument("focus.camera must be 0 or 1");
+    return {mode == "auto", static_cast<int>(code), x, y, j.value("camera", 0)};
 }
 
 nlohmann::json FocusSettings::json() const
 {
-    return {{"mode", automatic ? "auto" : "manual"}, {"position", position}, {"x", x}, {"y", y}};
+    return {{"mode", automatic ? "auto" : "manual"}, {"position", position},
+            {"x", x}, {"y", y}, {"camera", camera}};
 }
 
 LensFocus& lensFocus()
@@ -53,11 +57,14 @@ LensFocus::~LensFocus()
 void LensFocus::configure(FocusSettings settings, int rotation, bool refocus)
 {
     std::lock_guard<std::mutex> guard(mutex_);
+    if (settings.camera == 1) rotation = 180;
     if (!refocus && settings.automatic == settings_.automatic &&
+        settings.camera == settings_.camera &&
         settings.position == settings_.position && settings.x == settings_.x &&
         settings.y == settings_.y && rotation == rotation_)
         return;
     settings_ = settings;
+    waiting_ = false;
     rotation_ = rotation;
     state_ = State::Pending;
     error_.clear();
@@ -70,7 +77,7 @@ nlohmann::json LensFocus::status()
     std::lock_guard<std::mutex> guard(mutex_);
     const char* names[] = {"pending", "manual", "scanning", "scanning", "settling",
                            "locked", "low_contrast", "error"};
-    return {{"settings", settings_.json()}, {"state", verify_ && state_ == State::Manual ?
+    return {{"settings", settings_.json()}, {"state", waiting_ ? "unavailable" : verify_ && state_ == State::Manual ?
             "settling" : names[static_cast<int>(state_)]},
             {"position", position_}, {"max", limit}, {"error", error_}};
 }
@@ -147,9 +154,30 @@ double LensFocus::sharpness(const cv::Mat& luma) const
     return (dx.dot(dx) + dy.dot(dy)) / (roi.area() * light * light);
 }
 
-void LensFocus::onFrame(const cv::Mat& luma)
+bool LensFocus::needsSecondary()
 {
     std::lock_guard<std::mutex> guard(mutex_);
+    return settings_.automatic && settings_.camera == 1 && state_ != State::Error;
+}
+
+void LensFocus::secondaryUnavailable()
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    if (!settings_.automatic || settings_.camera != 1 || state_ == State::Error) return;
+    if (state_ == State::Coarse || state_ == State::Fine)
+        move(previous_);
+    if (state_ != State::Error) {
+        state_ = State::Pending;
+        waiting_ = true;
+    }
+}
+
+void LensFocus::onFrame(const cv::Mat& luma, int camera)
+{
+    std::lock_guard<std::mutex> guard(mutex_);
+    // Manual commands still work if the secondary sensor is offline.
+    if (camera != (settings_.automatic ? settings_.camera : 0)) return;
+    waiting_ = false;
     const auto now = Clock::now();
     if (state_ == State::Error || now < next_)
         return;

@@ -1,5 +1,5 @@
 /*
- * mtv3_cam_daemon.c — боевой демон MTV3: rkisp mainpath без rkaiq/ISPP.
+ * mtv3_cam_daemon.c — rkisp mainpath или --ispp 0/1 (scale0), без rkaiq.
  *   захват NV12 (MPLANE MMAP) + AE (гистограмма Y -> exposure/gain сенсора)
  *   + AWB gray-world (выходные U/V -> AWB_GAIN через rkisp-input-params)
  *   + BLS/GAMMA_OUT при старте.
@@ -17,7 +17,7 @@
  *
  * --shm: публикация кадров в /dev/shm/mtv3cam (ринг NV12 на 3 слота) для
  * приложения (SeeSharpPy ShmSource). Для CV задавайте уменьшенный -w/-h
- * (напр. 1056x784) — скейлит resizer mainpath, бесплатно.
+ * (напр. 1056x784). --ispp 1 публикует отдельное кольцо /dev/shm/mtv3cam1.
  *
  * Контуры:
  *   AE  — каждый кадр замер, коррекция раз в SETTLE кадров (латентность сенсора);
@@ -34,6 +34,10 @@
 #include <math.h>
 #include <time.h>
 #include <dirent.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include "camera_controls.h"
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <linux/videodev2.h>
@@ -63,7 +67,7 @@ typedef __s8  s8;  typedef __s16 s16; typedef __s32 s32; typedef __s64 s64;
 #define GAIN_MAX 248
 #define EXP_MIN 4
 #define AWB_MIN 128            /* 0.5x */
-#define AWB_MAX 2048           /* 8.0x — тёплые источники требуют >4x по синему */
+#define AWB_MAX 1023 /* CIF_ISP_AWB_GAIN_R_SET masks to 10 bits */
 #define AWB_G_MIN 180          /* нижний предел зелёного (fallback на тёплом свете) */
 
 static int xioctl(int fd, unsigned long req, void *arg)
@@ -73,25 +77,37 @@ static int xioctl(int fd, unsigned long req, void *arg)
 	return r;
 }
 
+/* Each virtual device repeats the same video node names. Scope by parent. */
+static int ispp = -1;
+
 static int find_node(const char *substr, const char *prefix, char *out, size_t olen)
 {
-	DIR *d = opendir("/sys/class/video4linux");
+	char root[128] = "/sys/class/video4linux";
+	if (!strcmp(substr, "stream_cif_mipi_id0"))
+		strcpy(root, "/sys/bus/platform/devices/rkcif_mipi_lvds/video4linux");
+	else if (!strcmp(prefix, "video") || !strcmp(substr, "rkisp-isp-subdev"))
+		snprintf(root, sizeof(root), "/sys/bus/platform/devices/%s-vir%d/video4linux",
+			 !strcmp(substr, "rkispp_scale0") ? "rkispp" : "rkisp",
+			 ispp == 1 ? 1 : 0);
+	DIR *d = opendir(root);
 	struct dirent *e;
-	char path[256], name[128];
+	char path[512], name[128];
 
 	if (!d)
 		return -1;
 	while ((e = readdir(d))) {
 		FILE *f;
-		if (strncmp(e->d_name, prefix, strlen(prefix)))
+		if (strncmp(e->d_name, prefix, strlen(prefix)) ||
+		    strlen(e->d_name) + sizeof("/dev/") > olen)
 			continue;
-		snprintf(path, sizeof(path), "/sys/class/video4linux/%s/name", e->d_name);
+		snprintf(path, sizeof(path), "%s/%s/name", root, e->d_name);
 		f = fopen(path, "r");
 		if (!f)
 			continue;
 		if (fgets(name, sizeof(name), f) && strstr(name, substr)) {
 			fclose(f);
-			snprintf(out, olen, "/dev/%s", e->d_name);
+			memcpy(out, "/dev/", 5);
+			memcpy(out + 5, e->d_name, strlen(e->d_name) + 1);
 			closedir(d);
 			return 0;
 		}
@@ -99,6 +115,142 @@ static int find_node(const char *substr, const char *prefix, char *out, size_t o
 	}
 	closedir(d);
 	return -1;
+}
+
+/* RV1126 shares one ISP between virtual cameras. Feed the short exposure
+ * raw reader with exported capture buffers, returning each one to the
+ * sensor only after RAW_RD has finished. The ISP parameter queue can
+ * block awaiting a frame, so keep this loop independent of AE/AWB. */
+struct params_ctx;
+static int params_submit_pending(struct params_ctx *p, uint32_t sequence);
+
+struct readback {
+	struct params_ctx *params;
+	int tx, rx, isp, dma[NBUF];
+	unsigned int bytes;
+};
+
+static int raw_open(const char *name, const char *prefix)
+{
+	char path[64];
+	if (find_node(name, prefix, path, sizeof(path))) {
+		fprintf(stderr, "Missing %s\n", name);
+		return -1;
+	}
+	printf("%s=%s\n", name, path);
+	return open(path, O_RDWR | O_CLOEXEC);
+}
+
+static int raw_init(struct readback *r, unsigned int w, unsigned int h)
+{
+	r->tx = raw_open(ispp ? "stream_cif_mipi_id0" : "rkisp_rawwr2", "video");
+	r->rx = raw_open("rkisp_rawrd2_s", "video");
+	r->isp = raw_open("rkisp-isp-subdev", "v4l-subdev");
+	if (r->tx < 0 || r->rx < 0 || r->isp < 0)
+		return -1;
+	unsigned int stride = 0;
+	for (int out = 0; out < 2; out++) {
+		int fd = out ? r->rx : r->tx;
+		struct v4l2_format f = { .type = out ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE :
+							V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
+		struct v4l2_pix_format_mplane *p = &f.fmt.pix_mp;
+		p->width = w;
+		p->height = h;
+		p->pixelformat = V4L2_PIX_FMT_SBGGR10;
+		p->field = V4L2_FIELD_NONE;
+		p->num_planes = 1;
+		if (xioctl(fd, VIDIOC_S_FMT, &f) < 0)
+			return -1;
+		printf("raw %s %ux%u stride=%u size=%u\n", out ? "in" : "out",
+		       p->width, p->height, p->plane_fmt[0].bytesperline, p->plane_fmt[0].sizeimage);
+		if (p->width != w || p->height != h || p->num_planes != 1 ||
+		    p->pixelformat != V4L2_PIX_FMT_SBGGR10 ||
+		    (out && stride != p->plane_fmt[0].bytesperline)) {
+			errno = EINVAL;
+			return -1;
+		}
+		stride = p->plane_fmt[0].bytesperline;
+		r->bytes = p->plane_fmt[0].sizeimage;
+		struct v4l2_requestbuffers req = { .count = NBUF, .type = f.type,
+			.memory = out ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP };
+		if (xioctl(fd, VIDIOC_REQBUFS, &req) < 0 || req.count < NBUF)
+			return -1;
+	}
+	for (unsigned int i = 0; i < NBUF; i++) {
+		struct v4l2_exportbuffer e = { .index = i, .flags = O_CLOEXEC,
+			.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
+		struct v4l2_plane pl = {0};
+		struct v4l2_buffer b = { .index = i, .type = e.type, .length = 1,
+			.memory = V4L2_MEMORY_MMAP, .m.planes = &pl };
+		if (xioctl(r->tx, VIDIOC_QUERYBUF, &b) < 0 || pl.length < r->bytes ||
+		    xioctl(r->tx, VIDIOC_EXPBUF, &e) < 0)
+			return -1;
+		r->dma[i] = e.fd;
+		if (xioctl(r->tx, VIDIOC_QBUF, &b) < 0)
+			return -1;
+	}
+	return 0;
+}
+
+/* Bound stalls so the supervisor can recover, and give finite captures
+ * a cancellation point even when the sensor stops sending frames. */
+static int raw_wait(int fd, short events)
+{
+	struct pollfd p = { .fd = fd, .events = events };
+	int ret;
+	do {
+		ret = poll(&p, 1, 3000);
+	} while (ret < 0 && errno == EINTR);
+	if (ret > 0 && (p.revents & events))
+		return 0;
+	if (ret >= 0)
+		errno = ret ? EIO : ETIMEDOUT;
+	return -1;
+}
+
+static void *raw_feed(void *ctx)
+{
+	struct readback *r = ctx;
+	int tx = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, rx = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+	const char *step = "raw STREAMON";
+	if (xioctl(r->rx, VIDIOC_STREAMON, &rx) < 0 ||
+	    xioctl(r->tx, VIDIOC_STREAMON, &tx) < 0)
+		goto failed;
+	for (int first = 1;; first = 0) {
+		struct v4l2_plane a = {0}, b = {0};
+		struct v4l2_buffer src = { .type = tx, .memory = V4L2_MEMORY_MMAP,
+			.length = 1, .m.planes = &a };
+		struct v4l2_buffer dst = { .type = rx, .memory = V4L2_MEMORY_DMABUF,
+			.length = 1, .m.planes = &b };
+		step = "raw capture";
+		if (raw_wait(r->tx, POLLIN) || xioctl(r->tx, VIDIOC_DQBUF, &src) < 0 ||
+		    src.index >= NBUF)
+			goto failed;
+		dst.index = src.index;
+		b.m.fd = r->dma[src.index];
+		b.bytesused = r->bytes;
+		b.length = a.length;
+		step = "raw import";
+		if (xioctl(r->rx, VIDIOC_QBUF, &dst) < 0)
+			goto failed;
+		uint64_t ns = (uint64_t)src.timestamp.tv_sec * 1000000000 + src.timestamp.tv_usec * 1000;
+		struct isp2x_csi_trigger trig = { .frame_timestamp = ns, .sof_timestamp = ns,
+			.frame_id = src.sequence, .mode = T_START_X1, .times = first };
+		step = "raw params";
+		if (params_submit_pending(r->params, src.sequence))
+			goto failed;
+		step = "raw trigger";
+		if (xioctl(r->isp, RKISP_CMD_TRIGGER_READ_BACK, &trig) < 0)
+			goto failed;
+		step = "raw completion";
+		if (raw_wait(r->rx, POLLOUT) || xioctl(r->rx, VIDIOC_DQBUF, &dst) < 0 ||
+		    dst.index != src.index ||
+		    xioctl(r->tx, VIDIOC_QBUF, &src) < 0)
+			goto failed;
+	}
+failed:
+	perror(step);
+	_exit(1);
 }
 
 static int s_ctrl(int fd, uint32_t id, int32_t val)
@@ -129,6 +281,9 @@ static int query_range(int fd, uint32_t id, int32_t *mn, int32_t *mx)
 /* ================= ISP params (BLS/GAMMA/AWB_GAIN) ================= */
 
 struct params_ctx {
+	double digital;
+	int readback, pending;
+	sem_t queued;
 	int fd;
 	void *map;
 	size_t maplen;
@@ -143,6 +298,18 @@ struct params_ctx {
 	int started;
 };
 
+/* Readback drops stale frame IDs. Queue only once the next RAW sequence
+ * is known, before triggering it. The capture thread owns DQBUF. */
+static int params_submit_pending(struct params_ctx *p, uint32_t sequence)
+{
+	if (!__atomic_exchange_n(&p->pending, 0, __ATOMIC_ACQUIRE))
+		return 0;
+	((struct isp2x_isp_params_cfg *)p->map)->frame_id = sequence;
+	if (xioctl(p->fd, VIDIOC_QBUF, &p->buf) < 0)
+		return -1;
+	return sem_post(&p->queued);
+}
+
 static void params_fill(struct params_ctx *p, int first)
 {
 	struct isp2x_isp_params_cfg *cfg = p->map;
@@ -155,28 +322,33 @@ static void params_fill(struct params_ctx *p, int first)
 		cfg->module_ens |= ISP2X_MODULE_CCM;
 	cfg->module_en_update = first ? cfg->module_ens : 0;
 	cfg->module_cfg_update = first ? cfg->module_ens :
-		(ISP2X_MODULE_AWB_GAIN |
+		(ISP2X_MODULE_AWB_GAIN | ISP2X_MODULE_GOC |
 		 (p->ccm_update ? ISP2X_MODULE_CCM : 0));
 	p->ccm_update = 0;
-	cfg->frame_id = 0;
+	/* Initial and online-mode buffers use frame zero from memset. */
 
 	cfg->others.bls_cfg.fixed_val.r  = p->bls;
 	cfg->others.bls_cfg.fixed_val.gr = p->bls;
 	cfg->others.bls_cfg.fixed_val.gb = p->bls;
 	cfg->others.bls_cfg.fixed_val.b  = p->bls;
 
-	cfg->others.gammaout_cfg.equ_segm = 1;   /* VERIFY: см. isp_params_v2x.c */
+	/* Apply residual low-light gain in the ISP tone curve. Keep black
+	 * and white fixed and roll off highlights instead of clipping. */
+	double hw = fmin(p->digital, AWB_MAX / fmax(p->gg, fmax(p->gr, p->gb)));
+	double lift = p->digital / hw;
+	cfg->others.gammaout_cfg.equ_segm = 1;
 	cfg->others.gammaout_cfg.offset = 0;
 	for (i = 0; i < ISP2X_GAMMA_OUT_MAX_SAMPLES; i++) {
 		double x = (double)i / (ISP2X_GAMMA_OUT_MAX_SAMPLES - 1);
+		x = lift * x / (1.0 + (lift - 1.0) * x);
 		cfg->others.gammaout_cfg.gamma_y[i] =
 			(uint16_t)(4095.0 * pow(x, 1.0 / 2.2) + 0.5);
 	}
 
-	cfg->others.awb_gain_cfg.gain_red     = p->gr;
-	cfg->others.awb_gain_cfg.gain_green_r = p->gg;
-	cfg->others.awb_gain_cfg.gain_green_b = p->gg;
-	cfg->others.awb_gain_cfg.gain_blue    = p->gb;
+	cfg->others.awb_gain_cfg.gain_red     = (uint16_t)lrint(p->gr * hw);
+	cfg->others.awb_gain_cfg.gain_green_r = (uint16_t)lrint(p->gg * hw);
+	cfg->others.awb_gain_cfg.gain_green_b = (uint16_t)lrint(p->gg * hw);
+	cfg->others.awb_gain_cfg.gain_blue    = (uint16_t)lrint(p->gb * hw);
 
 	/* CPROC: насыщенность/контраст (0x80 = 1.0x), сдвиги нулевые.
 	 * VERIFY: семантика *_range (1 = full range); если появится клип/серость —
@@ -211,7 +383,12 @@ static int params_push(struct params_ctx *p, int first)
 {
 	params_fill(p, first);
 	p->buf.bytesused = sizeof(struct isp2x_isp_params_cfg);
-	if (xioctl(p->fd, VIDIOC_QBUF, &p->buf) < 0) {
+	if (!first && p->readback) {
+		__atomic_store_n(&p->pending, 1, __ATOMIC_RELEASE);
+		while (sem_wait(&p->queued) < 0)
+			if (errno != EINTR)
+				return -1;
+	} else if (xioctl(p->fd, VIDIOC_QBUF, &p->buf) < 0) {
 		perror("params QBUF");
 		return -1;
 	}
@@ -275,7 +452,7 @@ static int params_init(struct params_ctx *p)
 
 /* ============== SHM-ринг для приложения (see_sharp.ShmSource) ============== */
 
-#define SHM_PATH  "/dev/shm/mtv3cam"
+#define SHM_PATH  (ispp == 1 ? "/dev/shm/mtv3cam1" : "/dev/shm/mtv3cam")
 #define SHM_MAGIC 0x4D335348u          /* в файле little-endian: "HS3M" */
 #define SHM_NSLOT 3
 
@@ -365,12 +542,21 @@ int main(int argc, char **argv)
 			ccm_sel = strcmp(argv[i], "auto") ? atoi(argv[i]) : -1;
 		}
 		else if (!strcmp(argv[i], "--shm")) shm_en = 1;
+		else if (!strcmp(argv[i], "--ispp")) {
+			if (++i >= argc || (strcmp(argv[i], "0") && strcmp(argv[i], "1"))) {
+				fprintf(stderr, "--ispp requires virtual camera 0 or 1\n");
+				return 2;
+			}
+			ispp = argv[i][0] - '0';
+		}
 		else if (!strcmp(argv[i], "-n")) nframes = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-o")) dump = argv[++i];
 	}
 
-	if (find_node("rkisp_mainpath", "video", vdev, sizeof(vdev)) ||
-	    find_node("ov13850", "v4l-subdev", sdev, sizeof(sdev))) {
+	const char *output = ispp >= 0 ? "rkispp_scale0" : "rkisp_mainpath";
+	const char *sensor = ispp == 1 ? "m01_f_ov13850 " : "m00_b_ov13850 ";
+	if (find_node(output, "video", vdev, sizeof(vdev)) ||
+	    find_node(sensor, "v4l-subdev", sdev, sizeof(sdev))) {
 		fprintf(stderr, "nodes not found\n");
 		return 1;
 	}
@@ -380,14 +566,14 @@ int main(int argc, char **argv)
 		perror("open");
 		return 1;
 	}
-	printf("mainpath=%s sensor=%s\n", vdev, sdev);
+	printf("%s=%s sensor=%s\n", output, vdev, sdev);
 
 	/* ISP params: BLS + gamma + начальный AWB 1x */
 	int sat_code = 128 * sat_pct / 100;
 	if (sat_code < 128) sat_code = 128;
 	if (sat_code > 255) sat_code = 255;
 	struct params_ctx pc = {
-		.bls = bls, .gr = 256, .gg = 256, .gb = 256,
+		.digital = 1.0, .bls = bls, .gr = 256, .gg = 256, .gb = 256,
 		.sat = (uint8_t)sat_code,
 	};
 	/* CCM-набор (все *_100 из донорского IQ ov13B10) + эталонные WB-гейны
@@ -425,8 +611,11 @@ int main(int argc, char **argv)
 	for (i = 0; i < 3; i++)
 		pc.ccm_o[i] = (int16_t)CCM_TBL[ccm_sel].m[9 + i];
 	int ccm_cur = ccm_sel, ccm_cand = ccm_sel, ccm_votes = 0;
-	if (params_init(&pc))
+	if (params_init(&pc)) {
+		if (ispp >= 0)
+			return 1;
 		fprintf(stderr, "params init failed — работаем на дефолтах ISP\n");
+	}
 
 	/* диапазоны сенсора */
 	int32_t exp_min = EXP_MIN, exp_max = H + 100, g_min = GAIN_MIN,
@@ -454,6 +643,13 @@ int main(int argc, char **argv)
 	printf("exp[%d..%d] gain[%d..%d] sensor_h=%d vts=%d line=%.2fus flick=%d\n",
 	       exp_min, exp_max, g_min, g_max, sensor_h, vts, line_us, flick);
 
+	struct readback raw = {0};
+	pthread_t feeder;
+	int dual = ispp >= 0 && !access("/sys/bus/platform/devices/rkisp-vir1/video4linux", F_OK);
+	if (dual && raw_init(&raw, sf.format.width, sf.format.height)) {
+		perror("raw init");
+		return 1;
+	}
 	/* формат и буферы MP */
 	struct v4l2_format fmt = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
 	fmt.fmt.pix_mp.width = W;
@@ -468,10 +664,16 @@ int main(int argc, char **argv)
 	W = fmt.fmt.pix_mp.width;
 	H = fmt.fmt.pix_mp.height;
 	int stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+	if (ispp >= 0 && (fmt.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12 ||
+	    fmt.fmt.pix_mp.num_planes != 1 || stride < W || W <= 0 || H <= 0 ||
+	    fmt.fmt.pix_mp.plane_fmt[0].sizeimage < (size_t)stride * H * 3 / 2)) {
+		fprintf(stderr, "Unexpected ISPP format or plane size\n");
+		return 1;
+	}
 	printf("negotiated %dx%d stride=%d\n", W, H, stride);
 
 	if (shm_en && shm_init(W, H, stride))
-		shm_en = 0;
+		return 1;
 
 	struct v4l2_requestbuffers req = {
 		.count = NBUF,
@@ -516,12 +718,21 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	if (dual) {
+		raw.params = &pc;
+		pc.readback = 1;
+		if (sem_init(&pc.queued, 0, 0))
+			return 1;
+	}
+	if (dual && pthread_create(&feeder, NULL, raw_feed, &raw))
+		return 1;
 	int32_t cur_exp = exp_max / 2, cur_gain = g_min * 2;
 	s_ctrl(sfd, V4L2_CID_ANALOGUE_GAIN, cur_gain);
 	s_ctrl(sfd, V4L2_CID_EXPOSURE, cur_exp);
 
 	FILE *df = dump ? fopen(dump, "w") : NULL;
 	int settle = SETTLE, frame = 0;
+	struct mtv3_sensor control = { .awb = awb_en, .ae = 1, .target = target };
 	uint32_t hist[256];
 
 	while (nframes == 0 || frame < nframes) {
@@ -554,11 +765,11 @@ int main(int argc, char **argv)
 		}
 		uint32_t acc = 0;
 		uint64_t ysum = 0;
-		int med = 0, p99 = 255;
+		int med = -1, p99 = 255;
 		for (i = 0; i < 256; i++) {
 			ysum += (uint64_t)i * hist[i];
 			acc += hist[i];
-			if (med == 0 && acc * 2 >= n) med = i;
+			if (med < 0 && acc * 2 >= n) med = i;
 			if (p99 == 255 && acc * 100 >= n * 99) p99 = i;
 		}
 		int mean = (int)(ysum / n);
@@ -569,14 +780,46 @@ int main(int argc, char **argv)
 		if (shm_en)
 			shm_write(y);
 
-		if (settle > 0) {
+		double digital = pc.digital;
+		uint16_t old_r = pc.gr, old_g = pc.gg, old_b = pc.gb;
+		if (shm_en && frame % 6 == 1) {
+			struct mtv3_sensor next;
+			if (mtv3_read_sensor(MTV3_CONTROL_PATH, ispp == 1, &next)) {
+				if (next.awb != control.awb) {
+					pc.gg = 256;
+					ccm_votes = 0;
+				}
+				if (next.ae != control.ae) settle = SETTLE;
+				control = next;
+			}
+		}
+		if (!control.awb && control.red) {
+			pc.gr = control.red;
+			pc.gg = control.green;
+			pc.gb = control.blue;
+		}
+		if (!control.ae) {
+			int ne = mtv3_exposure_lines(control.exposure_us, line_us, exp_min, exp_max);
+			int ng = control.gain < g_min ? g_min : control.gain > g_max ? g_max : control.gain;
+			digital = control.digital_pct / 100.0;
+			if (frame % 6 == 1 && (ne != cur_exp || ng != cur_gain)) {
+				if (s_ctrl(sfd, V4L2_CID_ANALOGUE_GAIN, ng) ||
+				    s_ctrl(sfd, V4L2_CID_EXPOSURE, ne)) {
+					perror("manual exposure");
+				} else {
+					cur_gain = ng;
+					cur_exp = ne;
+					printf("Manual exposure: %d lines, gain %d\n", ne, ng);
+				}
+			}
+		} else if (settle > 0) {
 			settle--;
 		} else {
 			/* low-key сцена: медиана вырождается в 0-1, переходим на mean */
-			int metric = med, tgt = target;
+			int metric = med, tgt = control.target;
 			if (med < 10) {
 				metric = mean;
-				tgt = target / 2;
+				tgt = control.target / 2;
 			}
 			double ratio;
 			if (p99 > 250)         ratio = 0.70;
@@ -586,7 +829,11 @@ int main(int argc, char **argv)
 			if (ratio > 1.5)  ratio = 1.5;
 			if (ratio < 0.66) ratio = 0.66;
 
-			if (ratio > 1.09 || ratio < 0.91) {
+			if (ratio > 1 && p99 >= 235)
+				ratio = 1;
+			if (ratio < 0.91 && digital > 1) {
+				digital = fmax(1.0, digital * ratio);
+			} else if (ratio > 1.09 || ratio < 0.91) {
 				double ev = (double)cur_exp * (double)cur_gain * ratio;
 				int32_t ne = (int32_t)(ev / (double)(g_min * 2));
 				/* сначала предел, потом кратность периоду мерцания:
@@ -598,6 +845,9 @@ int main(int argc, char **argv)
 				int32_t ng = (int32_t)(ev / (double)ne);
 				if (ng < g_min) ng = g_min;
 				if (ng > g_max) ng = g_max;
+				/* Boost only after reaching the flicker-safe sensor limit. */
+				if (pc.started && ne == cur_exp && cur_gain == g_max && ratio > 1)
+					digital = fmin(5.0, digital * fmin(1.25, ratio));
 				if (ne != cur_exp || ng != cur_gain) {
 					s_ctrl(sfd, V4L2_CID_ANALOGUE_GAIN, ng);
 					s_ctrl(sfd, V4L2_CID_EXPOSURE, ne);
@@ -611,7 +861,7 @@ int main(int argc, char **argv)
 		}
 
 		/* ---- AWB gray-world: раз в AWB_PERIOD кадров ---- */
-		if (awb_en && pc.started && frame % 5 == 0 && med > 10) {
+		if (control.awb && pc.started && frame % 5 == 0 && med > 10) {
 			/* robust gray-world: насыщенные зоны (цветные объекты)
 			 * не голосуют; при вырожденной выборке (весь кадр со
 			 * сдвигом — старт на тёплом свете) fallback на общее среднее */
@@ -647,14 +897,15 @@ int main(int argc, char **argv)
 				int go = emax > 0.04 || frame % AWB_PERIOD == 0;
 				if (go && emax > 0.01) {
 					double kk = emax > 0.04 ? 1.2 : 0.7;  /* быстрая фаза / точная фаза */
-					double nr = pc.gr * (1.0 - kk * ev2);
-					double nb = pc.gb * (1.0 - kk * eu);
+					/* BT.601 R-G and B-G errors relative to green. */
+					double nr = pc.gr * (1.0 - kk * (ev2 + 0.163 * eu));
+					double nb = pc.gb * (1.0 - kk * (eu + 0.338 * ev2));
 					if (nr < AWB_MIN) nr = AWB_MIN;
 					if (nr > AWB_MAX) nr = AWB_MAX;
 					if (nb < AWB_MIN) nb = AWB_MIN;
 					if (nb > AWB_MAX) nb = AWB_MAX;
-					pc.gr = (uint16_t)nr;
-					pc.gb = (uint16_t)nb;
+					pc.gr = (uint16_t)lrint(nr);
+					pc.gb = (uint16_t)lrint(nb);
 					/* очень тёплый свет: b на упоре, синевы не хватает
 					 * (eu<0) — балансируем опусканием зелёного;
 					 * возвращаем к 256, когда свет позволяет */
@@ -667,7 +918,7 @@ int main(int argc, char **argv)
 						if (ngg > 256) ngg = 256;
 						pc.gg = (uint16_t)ngg;
 					}
-					if (!params_push(&pc, 0))
+					if (old_r != pc.gr || old_g != pc.gg || old_b != pc.gb)
 						printf("AWB f%05d U=%.1f V=%.1f -> r=%d g=%d b=%d\n",
 						       frame, mu, mv, pc.gr, pc.gg, pc.gb);
 				}
@@ -676,7 +927,7 @@ int main(int argc, char **argv)
 
 		/* ---- CCM-автоселект: иллюминант с ближайшим wbGain ---- */
 		if (ccm_auto && pc.started && frame % 30 == 0 && med > 10) {
-			double r = pc.gr / 256.0, bb = pc.gb / 256.0;
+			double r = (double)pc.gr / pc.gg, bb = (double)pc.gb / pc.gg;
 			int best = ccm_cur;
 			double bd = 1e9;
 			for (int s = 1; s <= 5; s++) {
@@ -696,13 +947,22 @@ int main(int argc, char **argv)
 				for (i = 0; i < 9; i++)
 					pc.ccm_m[i] = (int16_t)lrintf(CCM_TBL[best].m[i] * 128.0f);
 				pc.ccm_update = 1;
-				if (!params_push(&pc, 0))
-					printf("CCM f%05d -> %s (r=%.2f b=%.2f)\n",
+				printf("CCM f%05d -> %s (r=%.2f b=%.2f)\n",
 					       frame, CCM_TBL[best].name, r, bb);
 				ccm_cur = best;
 				ccm_votes = 0;
 			}
 		}
+
+		int digital_changed = digital != pc.digital;
+		if (digital_changed) {
+			pc.digital = digital;
+			settle = SETTLE;
+			printf("AE  f%05d med=%d p99=%d digital=%.2f\n", frame, med, p99, digital);
+		}
+		if (pc.started && (old_r != pc.gr || old_g != pc.gg || old_b != pc.gb ||
+				   pc.ccm_update || digital_changed) && params_push(&pc, 0))
+			return 1;
 
 		if (xioctl(vfd, VIDIOC_QBUF, &b) < 0) {
 			perror("QBUF");
@@ -710,6 +970,13 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (dual) {
+		pthread_cancel(feeder);
+		pthread_join(feeder, NULL);
+		int tx = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, rx = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+		xioctl(raw.tx, VIDIOC_STREAMOFF, &tx);
+		xioctl(raw.rx, VIDIOC_STREAMOFF, &rx);
+	}
 	xioctl(vfd, VIDIOC_STREAMOFF, &t);
 	for (i = 0; i < (int)req.count; i++)
 		munmap(map[i], maplen[i]);

@@ -1,10 +1,10 @@
 #!/bin/sh
-# S60mtv3 — автостарт камерного тракта MTV3 (MP без ISPP) + SeeSharpPy.
+# S60mtv3 — автостарт MTV3 (MP или два ISPP scale0) + mainCV.
 # В overlay: /etc/init.d/S60mtv3 (chmod +x). Требует: /usr/bin/mtv3_cam_daemon,
 # /usr/bin/{init_mp.sh,mtv3_network.sh,mtv3_usb_gadget.sh},
 # /opt/seesharp/{mainCV,config.json} (C++ SeeSharp, MTV3_BOARD).
 #
-# CV-разрешение: сенсор работает 2112x1568, mainpath-resizer отдаёт CV_W x CV_H.
+# CV-разрешение: сенсор работает 2112x1568, выход MP или scale0 отдаёт CV_W x CV_H.
 
 SENSOR_W=2112
 SENSOR_H=1568
@@ -121,11 +121,28 @@ start() {
         echo 600000000 > "$NPU_DF/userspace/set_freq" 2>/dev/null
     fi
 
-    init_mp.sh $SENSOR_W $SENSOR_H >"$LOG.init.log" 2>&1
+    # Opt in by installing the marker alongside the dual-camera kernel.
+    # Prepare both graphs before either stream starts. Keep MP as fallback.
+    primary=
+    secondary=
+    if [ -f /etc/mtv3-dual-ispp ] &&
+       init_mp.sh "$SENSOR_W" "$SENSOR_H" ispp1 >"$LOG.init.log" 2>&1 &&
+       init_mp.sh "$SENSOR_W" "$SENSOR_H" ispp0 >>"$LOG.init.log" 2>&1; then
+        primary="--ispp 0"
+        secondary="--ispp 1"
+    else
+        [ ! -f /etc/mtv3-dual-ispp ] ||
+            echo "Dual ISPP unavailable, reverting to mainpath" >>"$LOG.init.log"
+        init_mp.sh "$SENSOR_W" "$SENSOR_H" >>"$LOG.init.log" 2>&1 || return 1
+    fi
     enable_vcm 2>>"$LOG.init.log"
 
-    respawn cam /usr/bin/mtv3_cam_daemon $DAEMON_ARGS &
+    respawn cam /usr/bin/mtv3_cam_daemon $DAEMON_ARGS $primary &
     echo $! > /var/run/mtv3_cam.pid
+    if [ -n "$secondary" ]; then
+        respawn cam1 /usr/bin/mtv3_cam_daemon $DAEMON_ARGS $secondary &
+        echo $! > /var/run/mtv3_cam1.pid
+    fi
 
     if [ -x "$APP_DIR/mainCV" ]; then
         ( cd "$APP_DIR" && respawn app ./mainCV --config "$APP_DIR/config.json" ) &
@@ -135,7 +152,7 @@ start() {
 
 stop() {
     leds_off
-    for p in /var/run/mtv3_app.pid /var/run/mtv3_cam.pid; do
+    for p in /var/run/mtv3_app.pid /var/run/mtv3_cam.pid /var/run/mtv3_cam1.pid; do
         [ -f $p ] && kill "$(cat $p)" 2>/dev/null && rm -f $p
     done
     killall mtv3_cam_daemon 2>/dev/null

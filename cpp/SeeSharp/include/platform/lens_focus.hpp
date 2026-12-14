@@ -11,19 +11,22 @@ struct FocusSettings
     bool automatic = false;
     int position = 0;
     double x = .5, y = .5;
+    int camera = 0;
 
     static FocusSettings parse(const nlohmann::json& j);
     nlohmann::json json() const;
 };
 
-// Only the camera capture thread accesses the actuator. Web requests enqueue
+// Only the selected camera drives the shared actuator. Web requests enqueue
 // changes without waiting for the lens or recreating a detector.
 class LensFocus
 {
 public:
     ~LensFocus();
     void configure(FocusSettings settings, int rotation, bool refocus = false);
-    void onFrame(const cv::Mat& luma);
+    void onFrame(const cv::Mat& luma, int camera = 0);
+    bool needsSecondary();
+    void secondaryUnavailable();
     nlohmann::json status();
 
 private:
@@ -38,6 +41,7 @@ private:
     Clock::time_point next_{}, cooldown_{};
     std::string error_;
     bool verify_ = false, weak_ = false;
+    bool waiting_ = false;
 
     bool connect();
     bool readPosition(int& code);

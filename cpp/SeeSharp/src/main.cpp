@@ -7,6 +7,8 @@
 // imshow + запись combined.avi (TEST CODE).
 
 #include <chrono>
+#include <algorithm>
+#include <cmath>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -57,6 +59,7 @@
 #ifdef MTV3_BOARD
 #include "pipeline/shm_source.hpp"
 #include "platform/lens_focus.hpp"
+#include "platform/camera_controls.hpp"
 #elif defined(HOST_WEB_UI)
 #ifdef HOST_CAMERA_SOURCE
 #include "pipeline/camera_source.hpp"
@@ -169,8 +172,23 @@ static int gPreviewMaxWidth = 960;
 static std::chrono::steady_clock::time_point gPreviewNextFrame{};
 static std::thread gPreviewThread;
 static std::atomic<int> gPreviewClients{0};
-// Зрители по потокам: [0] — аннотированный (/preview.mjpg), [1] — исходный (/source.mjpg).
-static std::atomic<int> gPreviewStreamClients[2];
+enum PreviewStream { Result, Source0, Source1 };
+static std::atomic<int> gPreviewStreamClients[3]{};
+static std::string gSource1Jpeg;
+static uint64_t gSource1Sequence = 0;
+#ifdef MTV3_BOARD
+static std::thread gSource1Thread;
+static std::thread gFocus1Thread;
+static CameraCorrection gCamera1Correction;
+
+static CameraCorrection secondaryCorrection(const nlohmann::json& general)
+{
+    GeneralParams p{};
+    parseImageCorrection(general.value("camera1", nlohmann::json::object()), p);
+    return CameraCorrection(p);
+}
+static std::condition_variable gSource1Wanted;
+#endif
 #if defined(MTV3_BOARD) || defined(RASPBERRY_CM5)
 static std::unique_ptr<SystemAdmin> gSystemAdmin;
 #endif
@@ -207,6 +225,10 @@ static void configurePreview(const nlohmann::json& config)
     gPreviewMaxFps = std::max(1, std::min(preview.value("max_fps", 15), 30));
     gPreviewMaxWidth = std::max(160, std::min(preview.value("max_width", 960), 1920));
     gPreviewNextFrame = {};
+    gPreviewJpegReady.notify_all();
+#ifdef MTV3_BOARD
+    gSource1Wanted.notify_all();
+#endif
 }
 
 static void updatePreview(const cv::Mat& source, const cv::Mat& result)
@@ -307,6 +329,157 @@ static void previewEncoderLoop()
     }
 }
 
+#ifdef MTV3_BOARD
+// Sample both camera pipelines without needing MJPEG viewers or moving the lenses.
+// Evaluate trial offsets locally so failed measurements never change the live video.
+static nlohmann::json equalizeBrightness()
+{
+    static std::mutex measuring;
+    std::unique_lock<std::mutex> busy(measuring, std::try_to_lock);
+    if (!busy) return {{"error", "busy"}};
+    const auto general = liveConfigOrFile().at("general_params");
+    const auto secondary = general.value("camera1", nlohmann::json::object());
+    GeneralParams reference{}, candidate{};
+    parseImageCorrection(general, reference);
+    parseImageCorrection(secondary, candidate);
+    const CameraCorrection first(reference);
+    ShmSource a("/dev/shm/mtv3cam", 350, false), b("/dev/shm/mtv3cam1", 350, false);
+    auto luminance = [](const cv::Mat& frame, const CameraCorrection& correction) {
+        cv::Mat sample;
+        cv::resize(frame, sample, {192, 144}, 0, 0, cv::INTER_NEAREST);
+        correction.apply(sample);
+        const auto mean = cv::mean(sample);
+        return .114 * mean[0] + .587 * mean[1] + .299 * mean[2];
+    };
+    for (int attempt = 0; attempt < 4; ++attempt)
+    {
+        const CameraCorrection second(candidate);
+        double left = 0, right = 0;
+        for (int i = 0; i < 5; ++i)
+        {
+            cv::Mat frame0, frame1;
+            if (!a.read(frame0) || !b.read(frame1)) return {{"error", "frames"}};
+            left += luminance(frame0, first) / 5;
+            right += luminance(frame1, second) / 5;
+        }
+        if (std::abs(left - right) <= 1.5)
+        {
+            std::lock_guard<std::mutex> lock(gLiveConfigMutex);
+            auto& current = gLiveConfig.at("general_params");
+            if (current != general) return {{"error", "changed"}};
+            std::lock_guard<std::mutex> preview(gPreviewMutex);
+            current["camera1"]["brightness"] = candidate.brightness;
+            gCamera1Correction = second;
+            return {{"brightness", candidate.brightness}, {"camera0", left}, {"camera1", right}};
+        }
+        candidate.brightness = std::clamp(std::round(candidate.brightness + left - right), -255., 255.);
+    }
+    return {{"error", "unstable"}};
+}
+
+// Independent readers keep point measurements out of the detection and AF loops.
+static std::string stereoSnapshot()
+{
+    static std::mutex capture;
+    std::unique_lock<std::mutex> busy(capture, std::try_to_lock);
+    if (!busy) return {};
+    {
+        std::lock_guard<std::mutex> lock(gPreviewMutex);
+        if (!gPreviewEnabled) return {};
+    }
+    ShmSource a("/dev/shm/mtv3cam", 300, false), b("/dev/shm/mtv3cam1", 300, false);
+    cv::Mat left, right, pair;
+    uint32_t ta, tb;
+    if (!a.readLuma(left, ta) || !b.readLuma(right, tb) || left.size() != right.size())
+        return {};
+    // Publication times are approximate. Reject pairs more than one frame apart.
+    if (std::min(ta - tb, tb - ta) > 34) return {};
+    cv::flip(right, right, -1);
+    cv::hconcat(left, right, pair);
+    std::vector<uchar> jpg;
+    if (!cv::imencode(".jpg", pair, jpg, {cv::IMWRITE_JPEG_QUALITY, 94})) return {};
+    return std::string(jpg.begin(), jpg.end());
+}
+
+// Autofocus must continue at capture cadence even with no MJPEG viewers.
+static void secondaryFocusLoop()
+{
+    std::unique_ptr<ShmSource> camera;
+    std::unique_lock<std::mutex> lock(gPreviewMutex);
+    while (gPreviewRunning)
+    {
+        lock.unlock();
+        const bool active = lensFocus().needsSecondary();
+        if (active)
+        {
+            if (!camera)
+                camera.reset(new ShmSource("/dev/shm/mtv3cam1", 300, false));
+            cv::Mat luma;
+            uint32_t timestamp;
+            if (camera->readLuma(luma, timestamp))
+                lensFocus().onFrame(luma, 1);
+            else
+            {
+                camera.reset();
+                lensFocus().secondaryUnavailable();
+            }
+        }
+        else camera.reset();
+        lock.lock();
+        if (!camera)
+            gSource1Wanted.wait_for(lock, std::chrono::milliseconds(200), [] { return !gPreviewRunning; });
+    }
+}
+
+static void source1EncoderLoop()
+{
+    HwJpegEncoder hardware;
+    std::unique_ptr<ShmSource> camera;
+    std::unique_lock<std::mutex> lock(gPreviewMutex);
+    while (gPreviewRunning)
+    {
+        if (!gPreviewStreamClients[Source1].load() || !gPreviewEnabled)
+        {
+            camera.reset();
+            gSource1Jpeg.clear();
+            gSource1Sequence = 0;
+            gSource1Wanted.wait(lock, [] {
+                return !gPreviewRunning || (gPreviewEnabled && gPreviewStreamClients[Source1].load());
+            });
+            continue;
+        }
+        const auto due = std::chrono::steady_clock::now() +
+                         std::chrono::milliseconds(1000 / gPreviewMaxFps);
+        const int quality = gPreviewJpegQuality, width = gPreviewMaxWidth;
+        const auto correction = gCamera1Correction;
+        lock.unlock();
+        cv::Mat frame;
+        std::string jpeg;
+        try {
+            if (!camera)
+                camera.reset(new ShmSource("/dev/shm/mtv3cam1", 300, false));
+            if (camera->read(frame))
+            {
+                cv::flip(frame, frame, -1); // Camera 1 is mounted upside down.
+                correction.apply(frame);
+                jpeg = encodePreview(hardware, frame, width, quality);
+            }
+        } catch (const cv::Exception& e) {
+            std::cerr << "Camera 1 preview: " << e.what() << std::endl;
+        }
+        if (jpeg.empty())
+            camera.reset();
+        lock.lock();
+        gSource1Jpeg = std::move(jpeg);
+        ++gSource1Sequence;
+        gPreviewJpegReady.notify_all();
+        gSource1Wanted.wait_until(lock, due, [] {
+            return !gPreviewRunning || !gPreviewStreamClients[Source1].load();
+        });
+    }
+}
+#endif
+
 static void startPreviewEncoder()
 {
     std::lock_guard<std::mutex> lock(gPreviewMutex);
@@ -314,6 +487,10 @@ static void startPreviewEncoder()
         return;
     gPreviewRunning = true;
     gPreviewThread = std::thread(previewEncoderLoop);
+#ifdef MTV3_BOARD
+    gSource1Thread = std::thread(source1EncoderLoop);
+    gFocus1Thread = std::thread(secondaryFocusLoop);
+#endif
 }
 
 static void stopPreviewEncoder()
@@ -324,6 +501,13 @@ static void stopPreviewEncoder()
     }
     gPreviewInputReady.notify_all();
     gPreviewJpegReady.notify_all();
+#ifdef MTV3_BOARD
+    gSource1Wanted.notify_all();
+    if (gFocus1Thread.joinable())
+        gFocus1Thread.join();
+    if (gSource1Thread.joinable())
+        gSource1Thread.join();
+#endif
     if (gPreviewThread.joinable())
         gPreviewThread.join();
 }
@@ -440,9 +624,20 @@ img{max-width:100%;border:1px solid #444}.streams{display:grid;grid-template-col
 .selectFrame{overflow:hidden}.selectFrame img{cursor:crosshair}
 .focusMark{position:absolute;pointer-events:none;transform:translate(-50%,-50%);width:20%;height:20%;box-sizing:border-box;border:2px solid #ffc34d;box-shadow:0 0 0 1px #1119}
 .focusMark[data-state=locked]{border-color:#6bf498}.focusMark[data-state=low_contrast]{border-color:#ff8768}
-#focusHint{display:block;color:#bbb;margin:3px 0}#focusHint[hidden],.noVideo #focusHint,.noVideo .focusMark{display:none}
+#focusHint,#focusHint1{display:block;color:#bbb;margin:3px 0}
+#focusHint[hidden],#focusHint1[hidden],.noVideo #focusHint,.noVideo #focusHint1,.noVideo .focusMark{display:none}
 .noVideo img,.noVideo canvas{display:none}.noVideoNote{display:none;padding:18px 8px;border:1px dashed #444;color:#888;font-size:13px}.noVideo .noVideoNote{display:block}
 #previewOff{display:none;margin:4px 0 10px;color:#888;font-size:13px}
+#sourceSwitch:not([hidden]){display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+#sourceSwitch span{margin-right:6px;color:#ccc}
+#sourceSwitch button{margin:0;padding:5px 12px;border-radius:4px}
+#sourceSwitch [aria-pressed=true]{background:#365b3c;border-color:#8aba89}
+#sources{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+#sources.both{grid-template-columns:repeat(2,minmax(0,1fr))}
+.streams.dualView #sources{grid-column:1/-1}
+.streams.dualView #vCell{grid-column:1/-1}
+#sources>div{min-width:0}
+#sourceSwitch{grid-column:1/-1}
 .row.classColorRow{flex-wrap:wrap;gap:6px 10px}.row.classColorRow label{flex:initial;display:flex;align-items:center;gap:4px}
 .blobSampler{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin:6px 0 4px}.blobSampler input{width:55px;background:#222;color:#eee;border:1px solid #555;padding:4px}
 details{border:1px solid #383838;margin:6px 0;background:#161616}
@@ -458,6 +653,8 @@ details details>summary{font-weight:normal;color:#9bd}
 .blobColorEditor label{flex:initial;display:flex;align-items:center;gap:4px}.blobColorEditor input[type=number]{width:70px}.blobColorEditor canvas{width:180px;height:180px;touch-action:none;cursor:crosshair}.blobColorEditor select{background:#222;color:#eee;padding:5px}.blobColorBounds{flex-basis:100%;display:grid;gap:6px}.blobColorChannels{display:flex;flex-wrap:wrap;gap:8px}.blobColorEditor .hint{flex-basis:100%;color:#aaa}
 .row input:focus{border-color:#7a7;outline:none}
 .cameraControls .row{flex-wrap:wrap;padding:5px 0}
+.cameraControls .row[hidden]{display:none}
+.cameraControls details{margin-top:8px}
 .cameraControls .row label{flex:0 0 160px}
 .cameraControls .row input[type=number]{width:68px}
 .cameraControls input[type=range]{flex:1;min-width:110px;max-width:320px;accent-color:#86c98b}
@@ -484,7 +681,11 @@ details details>summary{font-weight:normal;color:#9bd}
 &nbsp;<label class="hint"><input type="checkbox" id="raw" onchange="render()"> <span id="rawLabel">редактировать JSON</span></label></div>
 <div id="paramTabs"><button id="detectorTab" class="act" onclick="setParamTab('detector')">Detector parameters</button>
 <button id="generalTab" onclick="setParamTab('general')">General parameters</button>
-<button id="uartTab" onclick="setParamTab('uart')">UART metadata</button></div>
+<button id="uartTab" onclick="setParamTab('uart')">UART metadata</button>
+<button id="stereoTab" hidden onclick="setParamTab('stereo')" data-ru="Стереозрение" data-en="Stereo vision">Stereo vision</button></div>
+)HTML"
+#include "web/stereo.hpp"
+R"HTML(
 <div id="form"></div>
 <textarea id="cfg" spellcheck="false" style="display:none"></textarea>
 <div class="actions"><button id="applyButton" onclick="send('/apply')">Применить (до перезапуска)</button>
@@ -535,11 +736,19 @@ details details>summary{font-weight:normal;color:#9bd}
 </div>
 <aside class="side">
 <div id="previewOff">Web preview is disabled</div>
-<div class="streams" id="streams"><div id="srcCell" class="noVideo"><h4 id="sourceTitle">Source</h4><div class="selectFrame"><img id="src" alt=""><canvas id="selection"></canvas></div><div class="noVideoNote">No video</div>
+<div class="streams" id="streams">
+<div id="sourceSwitch" role="group" aria-labelledby="sourceSwitchLabel" hidden>
+<span id="sourceSwitchLabel">Camera</span>
+<button type="button" data-source="0" aria-pressed="true">0</button>
+<button type="button" data-source="1" aria-pressed="false">1</button>
+<button type="button" data-source="both" aria-pressed="false" id="showBoth">Both</button>
+</div>
+<div id="sources"><div id="srcCell" class="noVideo"><h4 id="sourceTitle">Source</h4><div class="selectFrame"><img id="src" alt=""><canvas id="selection"></canvas></div><div class="noVideoNote">No video</div>
 <span class="hint" id="focusHint" hidden></span>
 <div class="blobSampler" id="blobSampler"><span id="blobPatternLabel">Blob pattern index</span><input id="blobPattern" type="number" min="0" value="0">
 <button id="configureBlobButton" onclick="configureBlobFromSelection()">Configure blob from selected contour</button>
 <span class="hint" id="blobSelectionHint">Hold the pointer and trace the object contour</span></div></div>
+<div id="src1Cell" class="noVideo" hidden><h4 id="source1Title">Source 1</h4><div class="selectFrame"><img id="src1" alt="" draggable="false"></div><div class="noVideoNote">No video</div><span class="hint" id="focusHint1" hidden></span></div></div>
 <div id="vCell" class="noVideo"><h4 id="resultTitle">Detection result</h4><img id="v" alt=""><div class="noVideoNote">No video</div></div></div>
 </aside></div>
 <script>
@@ -616,6 +825,13 @@ function applyLocalization(){
   document.getElementById('previewOff').textContent=t2('Веб-просмотр выключен (web_preview.enabled в общих параметрах).','Web preview is disabled (web_preview.enabled in general parameters).');
   document.getElementById('language').value=language;
   seesharpLanguage=language;document.documentElement.lang=language;localizeStatic();
+  if(platformBoard==='mtv3'){
+    document.getElementById('sourceSwitchLabel').textContent=t2('Камера','Camera');
+    document.getElementById('showBoth').textContent=t2('Обе','Both');
+    document.getElementById('sourceTitle').textContent=tr('source')+' 0';
+    document.getElementById('source1Title').textContent=tr('source')+' 1';
+    document.getElementById('resultTitle').textContent=tr('result')+' · '+t2('Камера 0','Camera 0');
+  }
   [...document.getElementById('modes').children].forEach(button=>button.textContent=(modeNames[language]||modeNames.en)[button.dataset.m]||button.dataset.m);
 }
 function setLanguage(value){
@@ -624,7 +840,9 @@ function setLanguage(value){
 }
 // Пока кадров нет (камера молчит или просмотр выключен), области видео не
 // показываются и не принимают указатель.
-let streamsOn=true;
+let streamsOn=true,sourceView='0';
+const sourceSwitch=document.getElementById('sourceSwitch');
+const streamRetries={};
 function setVideoState(id,ready){
   document.getElementById(id+'Cell').classList.toggle('noVideo',!ready);
   if(id!=='src')return;
@@ -633,11 +851,31 @@ function setVideoState(id,ready){
 }
 function startVideoStream(id,path){
   const image=document.getElementById(id);
+  if(image.hasAttribute('src'))return;
   image.onload=()=>setVideoState(id,image.naturalWidth>0);
-  image.onerror=()=>{setVideoState(id,false);setTimeout(()=>{if(streamsOn)image.src=path+'?t='+Date.now();},1000);};
+  image.onerror=()=>{setVideoState(id,false);clearTimeout(streamRetries[id]);
+    streamRetries[id]=setTimeout(()=>{if(streamsOn&&image.onerror)image.src=path+'?t='+Date.now();},1000);};
   image.src=path+'?t='+Date.now();
 }
-function stopVideoStream(id){const image=document.getElementById(id);image.onload=null;image.onerror=null;image.removeAttribute('src');setVideoState(id,false);}
+function stopVideoStream(id){
+  clearTimeout(streamRetries[id]);
+  const image=document.getElementById(id);
+  image.onload=null;image.onerror=null;image.removeAttribute('src');setVideoState(id,false);
+}
+function selectSource(view){
+  sourceView=view;
+  for(const button of sourceSwitch.querySelectorAll('button'))
+    button.setAttribute('aria-pressed',String(button.dataset.source===view));
+  document.getElementById('sources').classList.toggle('both',view==='both');
+  document.getElementById('streams').classList.toggle('dualView',view==='both');
+  document.getElementById('srcCell').hidden=view==='1';
+  document.getElementById('src1Cell').hidden=view==='0';
+  if(streamsOn&&view!=='1')startVideoStream('src','/source.mjpg');else stopVideoStream('src');
+  if(streamsOn&&view!=='0')startVideoStream('src1','/source1.mjpg');else stopVideoStream('src1');
+  if(view!=='1')requestAnimationFrame(resizeSelectionOverlay);
+}
+for(const button of sourceSwitch.querySelectorAll('button'))
+  button.onclick=()=>selectSource(button.dataset.source);
 function updateStreams(){
   const enabled=(cfgObj.web_preview||{}).enabled!==false;
   document.getElementById('streams').style.display=enabled?'':'none';
@@ -645,8 +883,8 @@ function updateStreams(){
   if(!enabled)document.getElementById('blobSampler').style.display='none';
   if(enabled===streamsOn)return;
   streamsOn=enabled;
-  if(enabled){startVideoStream('src','/source.mjpg');startVideoStream('v','/preview.mjpg');}
-  else{stopVideoStream('src');stopVideoStream('v');}
+  selectSource(sourceView);
+  if(enabled)startVideoStream('v','/preview.mjpg');else stopVideoStream('v');
 }
 window.addEventListener('resize',resizeSelectionOverlay);
 const selectionCanvas=document.getElementById('selection'),selectionContext=selectionCanvas.getContext('2d');
@@ -729,6 +967,16 @@ function mark(){[...md.children].forEach(b=>b.className=b.dataset.m===cur?'act':
   selectionCanvas.style.pointerEvents=blobMode?'':'none';if(!blobMode){selectionStart=null;selectionPolygon=null;linkedAction=null;}
   updateStreams();drawSelection();}
 function setParamTab(tab){
+  if(tab==='stereo' || paramTab==='stereo'){
+    if(document.getElementById('raw').checked)cfgObj=JSON.parse(document.getElementById('cfg').value);
+    else cfgObj=collect();
+    document.getElementById('raw').checked=false;
+    document.getElementById('raw').parentElement.hidden=tab==='stereo';
+    document.getElementById('stereoTab').className=tab==='stereo'?'act':'';
+    document.getElementById('stereoPanel').hidden=tab!=='stereo';
+    document.getElementById('applyButton').parentElement.hidden=tab==='stereo';
+    if(tab==='stereo')stereo.open();
+  }
   paramTab=tab;
   document.getElementById('detectorTab').className=tab==='detector'?'act':'';
   document.getElementById('generalTab').className=tab==='general'?'act':'';
@@ -912,15 +1160,105 @@ function buildForm(obj,path,parent,open){
   }
 }
 const cameraDefaults={brightness:0,contrast:1,color_preset:'natural'};
-function renderCameraControls(parent,params){
+function renderEqualizer(parent){
+  const box=el('section','linkedEditor cameraControls'),button=el('button'),status=el('span','hint');
+  button.type='button';button.id='equalizeBrightness';
+  button.textContent=t2('Выровнять яркость','Equalize brightness');
+  status.setAttribute('role','status');
+  status.textContent=t2('Подстроить камеру 1 под камеру 0 по текущему видео. Сначала примените изменения.',
+    'Match camera 1 to camera 0 using live frames. Apply any pending edits first.');
+  button.onclick=async()=>{
+    if(button.disabled)return;
+    button.disabled=true;
+    status.textContent=t2('Измерение яркости…','Measuring brightness…');
+    try{
+      const response=await fetch('/equalize-brightness',{method:'POST'});
+      const result=await response.json();
+      if(result.error){
+        const errors={
+          busy:t2('Измерение уже выполняется.','Measurement already in progress.'),
+          frames:t2('Нужны кадры с обеих камер.','Both cameras must be streaming.'),
+          changed:t2('Настройки изменились. Повторите измерение.','Settings changed. Try again.'),
+          unstable:t2('Не удалось выровнять яркость. Удерживайте сцену неподвижной и повторите.','Could not match brightness. Keep the scene still and retry.')
+        };
+        status.textContent=errors[result.error]||t2('Ошибка измерения','Measurement failed');
+        return;
+      }
+      if(!response.ok||!Number.isFinite(result.brightness))throw Error();
+      cfgObj.general_params.camera1.brightness=result.brightness;
+      const input=document.getElementById('camera1-brightness');
+      if(input){input.value=result.brightness;input.oninput();}
+      status.textContent='Y₀ '+result.camera0.toFixed(1)+' · Y₁ '+result.camera1.toFixed(1)+' · '+
+        t2('Нажмите «Сохранить» для записи настроек.','Click Save to keep the adjustment.');
+    }catch{status.textContent=t2('Ошибка измерения. Проверьте соединение.','Measurement failed. Check the connection.');}
+    finally{button.disabled=false;}
+  };
+  box.appendChild(button);box.appendChild(status);parent.appendChild(box);
+}
+const sensorDefaults={awb:'auto',red:256,green:256,blue:256,exposure:'auto',target:110,exposure_us:10000,gain:64,digital_pct:100};
+function renderSensorControls(box,params,path){
+  const rows={},inputs={};
+  function add(key,label,lo,hi){
+    const row=rows[key]=el('div','row'),caption=el('label');
+    const input=inputs[key]=el(lo===undefined?'select':'input');
+    input.id=path.join('-')+'-sensor-'+key;
+    caption.htmlFor=input.id;caption.textContent=label;
+    input.dataset.path=JSON.stringify([...path,'sensor',key]);
+    if(lo===undefined){
+      input.dataset.t='s';
+      for(const value of ['auto','manual']){
+        const opt=el('option');opt.value=value;
+        opt.textContent=value==='auto'?t2('Авто','Auto'):t2('Вручную','Manual');
+        input.appendChild(opt);
+      }
+    }else{
+      input.type='number';input.min=lo;input.max=hi;input.step=1;input.required=true;
+      input.dataset.t='n';input.title=lo+'–'+hi;
+    }
+    input.value=params.sensor[key];row.appendChild(caption);row.appendChild(input);box.appendChild(row);
+  }
+  add('awb',t2('Баланс белого','White balance (AWB)'));
+  add('red',t2('Красный, 256 = 1×','Red, 256 = 1×'),128,1023);
+  add('green',t2('Зелёный, 256 = 1×','Green, 256 = 1×'),128,1023);
+  add('blue',t2('Синий, 256 = 1×','Blue, 256 = 1×'),128,1023);
+  add('exposure',t2('Экспозиция','Exposure'));
+  add('target',t2('Цель яркости, Y','Target luminance, Y'),20,220);
+  add('exposure_us',t2('Выдержка, мкс','Shutter, µs'),100,33000);
+  add('gain',t2('Усиление, 16 = 1×','Analog gain, 16 = 1×'),16,248);
+  add('digital_pct',t2('Цифровое усиление, %','Digital gain, %'),100,500);
+  function update(){
+    for(const key of ['red','green','blue'])rows[key].hidden=inputs.awb.value==='auto';
+    rows.target.hidden=inputs.exposure.value!=='auto';
+    for(const key of ['exposure_us','gain','digital_pct'])rows[key].hidden=!rows.target.hidden;
+    for(const key in rows){
+      if(rows[key].hidden && inputs[key].checkValidity && !inputs[key].checkValidity())
+        inputs[key].value=params.sensor[key];
+    }
+  }
+  inputs.awb.onchange=inputs.exposure.onchange=update;update();
+  const extra=el('details'),summary=el('summary');
+  summary.textContent=t2('Программная коррекция','Software adjustments');extra.appendChild(summary);
+  const trims={};
+  for(const key of ['exposure_ev','white_balance_bgr']){
+    const row=fieldRow(key,params[key],[...path,key]);
+    trims[key]=row.querySelector('[data-path]');extra.appendChild(row);
+  }
+  box.appendChild(extra);
+  return ()=>{
+    for(const key in inputs)inputs[key].value=sensorDefaults[key];
+    trims.exposure_ev.value=0;trims.white_balance_bgr.value='1, 1, 1';update();
+  };
+}
+function renderCameraControls(parent,params,camera){
+  const path=camera===1?['general_params','camera1']:['general_params'];
   const box=el('section','linkedEditor cameraControls'),title=el('h4');
-  title.textContent=t2('Настройки камеры','Camera settings');
+  title.textContent=camera===undefined?t2('Настройки камеры','Camera settings'):t2('Камера ','Camera ')+camera;
   box.appendChild(title);
   const controls={};
   for(const key of Object.keys(cameraDefaults)){
-    const row=fieldRow(key,params[key],['general_params',key]);
+    const row=fieldRow(key,params[key],[...path,key]);
     const input=row.querySelector('[data-path]'),label=row.querySelector('label');
-    input.id='camera-'+key;label.htmlFor=input.id;
+    input.id='camera'+(camera??'')+'-'+key;label.htmlFor=input.id;
     if(input.type==='number'){
       const slider=el('input');slider.type='range';slider.min=input.min;
       slider.max=key==='contrast'?3:input.max;slider.step=input.step;slider.value=input.value;
@@ -932,13 +1270,16 @@ function renderCameraControls(parent,params){
     controls[key]=input;
     box.appendChild(row);
   }
+  const resetSensor=camera===undefined?null:renderSensorControls(box,params,path);
   const reset=el('button'),note=el('span','hint');
   reset.type='button';reset.textContent=t2('Сбросить настройки камеры','Reset camera settings');
-  reset.onclick=()=>{for(const [key,value] of Object.entries(cameraDefaults)){
+  reset.onclick=()=>{if(resetSensor)resetSensor();for(const [key,value] of Object.entries(cameraDefaults)){
     const input=controls[key];input.value=value;if(input.oninput)input.oninput();
   }};
-  note.textContent=t2('«Применить» меняет видео и вход детектора. «Сохранить» сохраняет настройки после перезапуска.',
-    'Apply updates both previews and the detector input. Save keeps the settings after restart.');
+  note.textContent=camera===1?t2('Камера 1 работает независимо. Детектор использует камеру 0.',
+    'Camera 1 has separate settings. Detection uses camera 0.'):
+    t2('«Применить» меняет видео и вход детектора. «Сохранить» сохраняет настройки после перезапуска.',
+    'Apply updates the preview and detector input. Save keeps the settings after restart.');
   box.appendChild(note);box.appendChild(reset);parent.appendChild(box);
 }
 function render(){
@@ -951,14 +1292,18 @@ function render(){
   const f=document.getElementById('form');
   f.querySelectorAll('details[data-key]').forEach(d=>detailsState[d.dataset.key]=d.open);
   f.innerHTML='';
+  if(paramTab==='stereo')return;
   if(paramTab==='detector'&&cur==='blob_detection'&&!showAll)renderLinkedBlobEditor(f);
   if(paramTab==='detector'&&stockModels[cur]&&cfgObj[cur]&&!showAll)renderStockModelButton(f,cur);
   const sub={};
   if(paramTab==='general'){
-    renderCameraControls(f,cfgObj.general_params);
+    const dual=platformBoard==='mtv3';
+    if(dual)renderEqualizer(f);
+    renderCameraControls(f,cfgObj.general_params,dual?0:undefined);
+    if(dual)renderCameraControls(f,cfgObj.general_params.camera1,1);
     renderFocusControls(f);
     sub.general_params={...cfgObj.general_params};
-    if(platformBoard==='mtv3')delete sub.general_params.focus;
+    if(dual)for(const key of ['focus','camera1','sensor','exposure_ev','white_balance_bgr'])delete sub.general_params[key];
     for(const key of Object.keys(cameraDefaults))delete sub.general_params[key];
   }
   else if(paramTab==='uart'){
@@ -989,6 +1334,15 @@ function collect(){
 const drawColorDefaults={line_detection:'#ffffff',circle_detection:'#00ff00',aruco_detection:'#00ff00'};
 function normalizeConfig(config){
   config.general_params=Object.assign({},cameraDefaults,config.general_params);
+  if(typeof platformBoard!=='undefined' && platformBoard==='mtv3'){
+    const g=config.general_params;
+    g.camera1=Object.assign({},cameraDefaults,g.camera1);
+    for(const p of [g,g.camera1]){
+      p.sensor=Object.assign({},sensorDefaults,p.sensor);
+      p.exposure_ev??=0;
+      p.white_balance_bgr??=[1,1,1];
+    }
+  }
   Object.entries(classColorSections).forEach(([section,keys])=>{const s=(config||{})[section];if(!s||typeof s!=='object')return;
     if(!Array.isArray(s.class_colors))s.class_colors=[];
     s.class_colors.forEach(entry=>{if(entry.class===undefined)entry.class='';entry.class=String(entry.class);
@@ -1016,6 +1370,10 @@ function load(){fetch('/config').then(r=>r.json()).then(j=>{
   else language=(j.general_params||{}).ui_language==='en'?'en':'ru';
   cur=(j.general_params||{}).processing_mode||cur;applyLocalization();mark();render();});}
 function current(){
+  if(!document.getElementById('raw').checked){
+    const invalid=[...document.querySelectorAll('.cameraControls input[data-path]')].find(i=>!i.checkValidity());
+    if(invalid){invalid.reportValidity();return null;}
+  }
   if(!document.getElementById('raw').checked){const invalid=[...document.querySelectorAll('.blobColorEditor input')].find(i=>!i.checkValidity());if(invalid){invalid.reportValidity();return null;}}
   if(document.getElementById('raw').checked){
     try{return normalizeConfig(JSON.parse(document.getElementById('cfg').value));}
@@ -1082,7 +1440,7 @@ function adminNetwork(){try{adminPost(JSON.parse(admNet.value));}catch(e){adminS
 // Администрирование есть только на модуле (MTV3/CM5): в хостовой сборке панель
 // скрыта, а при выключенном терминале его кнопка недоступна.
 function adminInfo(){return fetch('/admin/info',{cache:'no-store'}).then(r=>r.json()).then(info=>{platformBoard=info.board||'host';
-  if(platformBoard==='mtv3')requestFocus();
+  if(platformBoard==='mtv3'){sourceSwitch.hidden=false;document.getElementById('stereoTab').hidden=false;requestFocus();}
   const ssd=document.getElementById('applySsd');if(ssd)ssd.hidden=platformBoard!=='mtv3';
   document.getElementById('adminPanel').hidden=!info.available;
   document.getElementById('admCmd').disabled=document.getElementById('admRun').disabled=!info.terminal_enabled;
@@ -1162,22 +1520,26 @@ static void sendFile(socket_t c, const char* type, const std::string& path,
     }
 }
 
-static void sendMjpegStream(socket_t c, bool source)
+static void sendMjpegStream(socket_t c, PreviewStream stream)
 {
     struct ClientGuard
     {
         explicit ClientGuard(int stream) : stream_(stream)
         {
+            std::lock_guard<std::mutex> lock(gPreviewMutex);
             ++gPreviewStreamClients[stream_];
-            ++gPreviewClients;
+            if (stream_ != Source1) ++gPreviewClients;
+#ifdef MTV3_BOARD
+            else gSource1Wanted.notify_all();
+#endif
         }
         ~ClientGuard()
         {
-            --gPreviewClients;
+            if (stream_ != Source1) --gPreviewClients;
             --gPreviewStreamClients[stream_];
         }
         int stream_;
-    } clientGuard(source ? 1 : 0);
+    } clientGuard(stream);
     static constexpr char header[] =
         "HTTP/1.0 200 OK\r\n"
         "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
@@ -1193,19 +1555,20 @@ static void sendMjpegStream(socket_t c, bool source)
         std::string jpeg;
         {
             std::unique_lock<std::mutex> lock(gPreviewMutex);
+            const auto& sequence = stream == Source1 ? gSource1Sequence : gPreviewJpegSequence;
             gPreviewJpegReady.wait_for(lock, std::chrono::seconds(2), [&] {
-                return !gPreviewRunning || gPreviewJpegSequence != sentSequence;
+                return !gPreviewRunning || !gPreviewEnabled || sequence != sentSequence;
             });
-            if (!gPreviewRunning)
+            if (!gPreviewRunning || !gPreviewEnabled)
                 return;
-            if (gPreviewJpegSequence == sentSequence)
+            if (sequence == sentSequence)
                 continue;
-            const std::string& current = source ? gPreviewSourceJpeg
-                                                : gPreviewResultJpeg;
+            const std::string& current = stream == Source1 ? gSource1Jpeg :
+                                         stream == Source0 ? gPreviewSourceJpeg : gPreviewResultJpeg;
+            sentSequence = sequence;
             if (current.empty())
-                continue;
+                return;
             jpeg = current;
-            sentSequence = gPreviewJpegSequence;
         }
         char partHeader[128];
         int size = snprintf(partHeader, sizeof(partHeader),
@@ -1289,6 +1652,18 @@ static void controlServer(int port)
         bool isSave = req.compare(0, 13, "POST /config ") == 0;
 
 #ifdef MTV3_BOARD
+        if (req.rfind("POST /equalize-brightness ", 0) == 0)
+        {
+            try {
+                const auto result = equalizeBrightness();
+                sendReply(c, result.contains("error") ? 409 : 200, "application/json", result.dump());
+            } catch (const std::exception& e) {
+                std::cerr << "Brightness measurement: " << e.what() << std::endl;
+                sendReply(c, 503, "application/json", R"({"error":"frames"})");
+            }
+            platform::socketClose(c);
+            return;
+        }
         if (req.rfind("GET /focus ", 0) == 0 || req.rfind("POST /focus ", 0) == 0)
         {
             try
@@ -1494,12 +1869,26 @@ static void controlServer(int port)
         }
         else if (req.compare(0, 17, "GET /preview.mjpg") == 0)
         {
-            sendMjpegStream(c, false);
+            sendMjpegStream(c, Result);
         }
         else if (req.compare(0, 16, "GET /source.mjpg") == 0)
         {
-            sendMjpegStream(c, true);
+            sendMjpegStream(c, Source0);
         }
+#ifdef MTV3_BOARD
+        else if (startsWith(req, "GET /source1.mjpg"))
+        {
+            sendMjpegStream(c, Source1);
+        }
+        else if (startsWith(req, "GET /stereo.jpg "))
+        {
+            std::string jpg;
+            try { jpg = stereoSnapshot(); }
+            catch (const cv::Exception& e) { std::cerr << e.what() << std::endl; }
+            if (jpg.empty()) sendReply(c, 503, "text/plain", "Stereo pair unavailable");
+            else sendReply(c, 200, "image/jpeg", jpg, "Cache-Control: no-store\r\n");
+        }
+#endif
         else if (req.compare(0, 16, "GET /preview.jpg") == 0)
         {
             std::string jpeg;
@@ -1815,6 +2204,8 @@ int main(int argc, char** argv)
         gLiveConfig = reader.getRawConfig();
 #ifdef MTV3_BOARD
         const auto& general = gLiveConfig.at("general_params");
+        gCamera1Correction = secondaryCorrection(general);
+        mtv3::PendingControls(general).publish();
         lensFocus().configure(FocusSettings::parse(general.value("focus", nlohmann::json::object())),
                               general.value("camera_rotation", 0));
 #endif
@@ -1828,10 +2219,21 @@ int main(int argc, char** argv)
 #ifdef MTV3_BOARD
             const auto& general = j.at("general_params");
             const auto focus = FocusSettings::parse(general.value("focus", nlohmann::json::object()));
+            auto correction = secondaryCorrection(general);
+            mtv3::PendingControls controls(general);
+            static std::mutex applyMutex;
+            std::lock_guard<std::mutex> serial(applyMutex);
 #endif
             manager.reconfigure(runtimeConfig(j));
             {
                 std::lock_guard<std::mutex> lock(gLiveConfigMutex);
+#ifdef MTV3_BOARD
+                controls.publish();
+                {
+                    std::lock_guard<std::mutex> previewLock(gPreviewMutex);
+                    gCamera1Correction = std::move(correction);
+                }
+#endif
                 gLiveConfig = j;
 #ifdef MTV3_BOARD
                 lensFocus().configure(focus, general.value("camera_rotation", 0));

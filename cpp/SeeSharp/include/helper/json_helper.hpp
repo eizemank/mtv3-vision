@@ -172,11 +172,8 @@ inline void from_json(const nlohmann::json& j, CircleParams& p)
     requireRange("circle_detection.max_radius", p.maxRadius, 0, 100000);
 }
 
-inline void from_json(const nlohmann::json& j, GeneralParams& p)
+inline void parseImageCorrection(const nlohmann::json& j, GeneralParams& p)
 {
-    j.at(ConfigKeys::DEBUG_MODE).get_to(p.debugMode);
-    p.processingType = processingTypeFromString(j.at(ConfigKeys::PROCESSING_MODE).get<std::string>());
-    p.cameraRotation = j.value("camera_rotation", 0);
     p.exposureEv = j.value("exposure_ev", 0.0);
     p.contrast = j.value("contrast", 1.0);
     p.brightness = j.value("brightness", 0.0);
@@ -196,6 +193,14 @@ inline void from_json(const nlohmann::json& j, GeneralParams& p)
     requireRange("general_params.brightness", p.brightness, -255, 255);
     for (double gain : whiteBalance)
         requireRange("general_params.white_balance_bgr", gain, 0, 100);
+}
+
+inline void from_json(const nlohmann::json& j, GeneralParams& p)
+{
+    j.at(ConfigKeys::DEBUG_MODE).get_to(p.debugMode);
+    p.processingType = processingTypeFromString(j.at(ConfigKeys::PROCESSING_MODE).get<std::string>());
+    p.cameraRotation = j.value("camera_rotation", 0);
+    parseImageCorrection(j, p);
     if (p.cameraRotation != 0 && p.cameraRotation != 90 &&
         p.cameraRotation != 180 && p.cameraRotation != 270)
         throw std::invalid_argument(

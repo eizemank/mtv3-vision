@@ -1,0 +1,281 @@
+--- a/arch/arm/boot/dts/rv1126-mtv3.dts
++++ b/arch/arm/boot/dts/rv1126-mtv3.dts
+@@ -1031,36 +1031,36 @@
+ 		};
+ 	};
+ 
+-	// ov13850_2: ov13850@36 {
+-	// 	compatible = "ovti,ov13850";
+-	// 	reg = <0x36>;
+-	// 	clocks = <&cru CLK_MIPICSI_OUT>;
+-	// 	clock-names = "xvclk";
+-	// 	power-domains = <&power RV1126_PD_VI>;
+-	// 	pinctrl-names = "rockchip,camera_default";
+-	// 	pinctrl-0 = <&mipicsi_clk0>;		/* GPIO2_A3 = MIPI_CLK2 */
+-	// 	avdd-supply = <&vcc_avdd>;
+-	// 	dovdd-supply = <&vcc_dovdd>;
+-	// 	dvdd-supply = <&vcc_dvdd>;
+-	// 	pwdn-gpios  = <&gpio1 RK_PD5 GPIO_ACTIVE_HIGH>;	/* PDN2 V20 */
+-	// 	// reset-gpios = <&gpio1 RK_PD7 GPIO_ACTIVE_LOW>;	/* XSD2 U18 */
+-	// 	rockchip,camera-module-index = <1>;
+-	// 	rockchip,camera-module-facing = "front";
+-	// 	rockchip,camera-module-name = "OV13850-CAM2";
+-	// 	rockchip,camera-module-lens-name = "default";
+-
+-	// 	port {
+-	// 		ucam_out1: endpoint {
+-	// 			remote-endpoint = <&mipi_in_ucam0>;
+-	// 			data-lanes = <1 2>;
+-	// 		};
+-	// 	};
+-	// };
++	ov13850_2: ov13850@36 {
++		compatible = "ovti,ov13850";
++		reg = <0x36>;
++		ovti,mtv3-assign-sccb;
++		clocks = <&cru CLK_MIPICSI_OUT>;
++		clock-names = "xvclk";
++		power-domains = <&power RV1126_PD_VI>;
++		pinctrl-names = "rockchip,camera_default";
++		pinctrl-0 = <&mipicsi_clk0>;		/* GPIO2_A3 = MIPI_CLK2 */
++		avdd-supply = <&vcc_avdd>;
++		dovdd-supply = <&vcc_dovdd>;
++		dvdd-supply = <&vcc_dvdd>;
++		pwdn-gpios  = <&gpio1 RK_PD5 GPIO_ACTIVE_HIGH>;	/* PDN2 V20 */
++		rockchip,camera-module-index = <1>;
++		rockchip,camera-module-facing = "front";
++		rockchip,camera-module-name = "OV13850-CAM2";
++		rockchip,camera-module-lens-name = "default";
++
++		port {
++			ucam_out1: endpoint {
++				remote-endpoint = <&mipi_in_ucam0>;
++				data-lanes = <1 2>;
++			};
++		};
++	};
+ };
+ 
+ /* ---------------- csi_dphy0 <- cam1, -> mipi_csi2 ---------------- */
+ &csi_dphy0 {
+-	status = "disabled";
++	status = "okay";
+ 
+ 	ports {
+ 		#address-cells = <1>;
+@@ -1073,7 +1073,7 @@
+ 
+ 			mipi_in_ucam0: endpoint@1 {
+ 				reg = <1>;
+-				// remote-endpoint = <&ucam_out1>;
++				remote-endpoint = <&ucam_out1>;
+ 				data-lanes = <1 2>;
+ 			};
+ 		};
+@@ -1128,7 +1128,7 @@
+ 
+ /* ---------------- mipi_csi2: csi_dphy0 -> rkcif ---------------- */
+ &mipi_csi2 {
+-	status = "disabled";
++	status = "okay";
+ 
+ 	ports {
+ 		#address-cells = <1>;
+@@ -1167,11 +1167,11 @@
+ 
+ /* ---------------- rkcif (CIF путь cam1) ---------------- */
+ &rkcif {
+-	status = "disabled";
++	status = "okay";
+ };
+ 
+ &rkcif_mipi_lvds {
+-	status = "disabled";
++	status = "okay";
+ 
+ 	port {
+ 		cif_mipi_in: endpoint {
+@@ -1182,7 +1182,7 @@
+ };
+ 
+ &rkcif_mipi_lvds_sditf {
+-	status = "disabled";
++	status = "okay";
+ 
+ 	port {
+ 		cif_sditf: endpoint {
+@@ -1222,7 +1222,7 @@
+ };
+ 
+ &rkisp_vir1 {
+-	status = "disabled";
++	status = "okay";
+ 
+ 	ports {
+ 		#address-cells = <1>;
+@@ -1251,7 +1251,7 @@
+ };
+ 
+ &rkispp_vir1 {
+-	status = "disabled";
++	status = "okay";
+ };
+ 
+ &rkispp_mmu {
+--- a/drivers/media/i2c/ov13850.c
++++ b/drivers/media/i2c/ov13850.c
+@@ -86,7 +86,7 @@
+ 
+ #define OV13850_NAME			"ov13850"
+ 
+-static const struct regval *ov13850_global_regs;
++static DEFINE_MUTEX(ov13850_power_lock);
+ 
+ static const char * const ov13850_supply_names[] = {
+ 	"avdd",		/* Analog power */
+@@ -112,6 +112,8 @@
+ };
+ 
+ struct ov13850 {
++	const struct regval	*global_regs;
++	bool			assign_sccb;
+ 	struct i2c_client	*client;
+ 	struct clk		*xvclk;
+ 	struct gpio_desc	*power_gpio;
+@@ -1093,7 +1095,7 @@
+ 			goto unlock_and_return;
+ 		}
+ 
+-		ret = ov13850_write_array(ov13850->client, ov13850_global_regs);
++		ret = ov13850_write_array(ov13850->client, ov13850->global_regs);
+ 		if (ret) {
+ 			v4l2_err(sd, "could not set init registers\n");
+ 			pm_runtime_put_noidle(&client->dev);
+@@ -1118,7 +1120,45 @@
+ 	return DIV_ROUND_UP(cycles, OV13850_XVCLK_FREQ / 1000 / 1000);
+ }
+ 
+-static int __ov13850_power_on(struct ov13850 *ov13850)
++/* Both MTV3 R2A sensors power up at 0x10. With the peer in standby,
++ * change only the second sensor's volatile SCCB ID. The always-on rails
++ * retain it through PWDN. The R1A reset sequence would undo the change.
++ */
++static int mtv3_default_id(struct i2c_adapter *adap, u8 *id)
++{
++	u8 reg[] = { 0x30, 0x0a };
++	struct i2c_msg msgs[] = {
++		{ .addr = 0x10, .buf = reg, .len = sizeof(reg) },
++		{ .addr = 0x10, .flags = I2C_M_RD, .buf = id, .len = 3 },
++	};
++	int ret = i2c_transfer(adap, msgs, ARRAY_SIZE(msgs));
++
++	return ret == ARRAY_SIZE(msgs) ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int mtv3_assign_sccb(struct i2c_client *client)
++{
++	u8 id[3], data[] = { 0x30, 0x0c, 0x6c };
++	struct i2c_msg msg = { .addr = 0x10, .buf = data, .len = sizeof(data) };
++	u32 val;
++	int ret;
++
++	/* A warm restart can retain the programmed address. */
++	if (!ov13850_read_reg(client, OV13850_REG_CHIP_ID, 2, &val))
++		return val == CHIP_ID ? 0 : -ENODEV;
++
++	ret = mtv3_default_id(client->adapter, id);
++	if (ret || id[0] != 0xd8 || id[1] != 0x50 || id[2] != 0x20)
++		return -ENODEV;
++	ret = i2c_transfer(client->adapter, &msg, 1);
++	if (ret != 1)
++		return ret < 0 ? ret : -EIO;
++	usleep_range(2000, 3000);
++	ret = ov13850_read_reg(client, OV13850_REG_CHIP_ID, 3, &val);
++	return ret ? ret : (val == 0xd8506c ? 0 : -EIO);
++}
++
++static int ov13850_power_up(struct ov13850 *ov13850)
+ {
+ 	int ret;
+ 	u32 delay_us;
+@@ -1157,6 +1197,16 @@
+ 	if (!IS_ERR(ov13850->reset_gpio))
+ 		gpiod_set_value_cansleep(ov13850->reset_gpio, 1);
+ 
++	if (ov13850->assign_sccb) {
++		u8 id[3];
++
++		/* Do not write to the default address if CAM1 is awake. */
++		ret = mtv3_default_id(ov13850->client->adapter, id);
++		if (ret != -ENXIO && ret != -EREMOTEIO) {
++			ret = ret ? ret : -EPROBE_DEFER;
++			goto disable_supplies;
++		}
++	}
+ 	usleep_range(500, 1000);
+ 	if (!IS_ERR(ov13850->pwdn_gpio))
+ 		gpiod_set_value_cansleep(ov13850->pwdn_gpio, 1);
+@@ -1165,11 +1215,32 @@
+ 	delay_us = ov13850_cal_delay(8192);
+ 	usleep_range(delay_us, delay_us * 2);
+ 
++	if (ov13850->assign_sccb) {
++		usleep_range(10000, 12000);
++		ret = mtv3_assign_sccb(ov13850->client);
++		if (ret) {
++			gpiod_set_value_cansleep(ov13850->pwdn_gpio, 0);
++			goto disable_supplies;
++		}
++		ov13850->assign_sccb = false;
++	}
+ 	return 0;
+ 
++disable_supplies:
++	regulator_bulk_disable(OV13850_NUM_SUPPLIES, ov13850->supplies);
+ disable_clk:
+ 	clk_disable_unprepare(ov13850->xvclk);
+ 
++	return ret;
++}
++
++static int __ov13850_power_on(struct ov13850 *ov13850)
++{
++	int ret;
++
++	mutex_lock(&ov13850_power_lock);
++	ret = ov13850_power_up(ov13850);
++	mutex_unlock(&ov13850_power_lock);
+ 	return ret;
+ }
+ 
+@@ -1462,10 +1533,13 @@
+ 		return ret;
+ 	}
+ 
++	if (of_property_read_bool(dev->of_node, "ovti,mtv3-assign-sccb") &&
++	    id != OV13850_R2A)
++		return -ENODEV;
+ 	if (id == OV13850_R2A)
+-		ov13850_global_regs = ov13850_global_regs_r2a;
++		ov13850->global_regs = ov13850_global_regs_r2a;
+ 	else
+-		ov13850_global_regs = ov13850_global_regs_r1a;
++		ov13850->global_regs = ov13850_global_regs_r1a;
+ 	dev_info(dev, "Detected OV%06x sensor, REVISION 0x%x\n", CHIP_ID, id);
+ 
+ 	return 0;
+@@ -1536,6 +1610,14 @@
+ 	if (IS_ERR(ov13850->pwdn_gpio))
+ 		dev_warn(dev, "Failed to get pwdn-gpios\n");
+ 
++	ov13850->assign_sccb = of_property_read_bool(node, "ovti,mtv3-assign-sccb");
++	if (ov13850->assign_sccb) {
++		if (client->addr != 0x36)
++			return -EINVAL;
++		if (IS_ERR(ov13850->pwdn_gpio))
++			return PTR_ERR(ov13850->pwdn_gpio);
++	}
++
+ 	ret = ov13850_configure_regulators(ov13850);
+ 	if (ret) {
+ 		dev_err(dev, "Failed to get power regulators\n");

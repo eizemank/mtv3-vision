@@ -21,7 +21,7 @@ class ShmSource : public IFrameSource
 public:
     // timeout_ms — и на ожидание появления ринга (старт демона), и на кадр
     explicit ShmSource(const char* path = "/dev/shm/mtv3cam",
-                       int timeout_ms = 5000);
+                       int timeout_ms = 5000, bool driveFocus = true);
     ~ShmSource();
 
     ShmSource(const ShmSource&) = delete;
@@ -33,8 +33,10 @@ public:
 
     int width() const;
     int height() const;
+    bool readLuma(cv::Mat& gray, uint32_t& publishedMs);
 
 private:
+    bool readFrame(cv::Mat& frame, uint32_t* publishedMs);
     struct Header
     {
         uint32_t magic, version;
@@ -51,6 +53,7 @@ private:
     size_t maplen_ = 0;
     uint32_t lastSeq_ = 0;
     int timeoutMs_;
+    bool driveFocus_;
 
     bool openWait(const char* path);
 };

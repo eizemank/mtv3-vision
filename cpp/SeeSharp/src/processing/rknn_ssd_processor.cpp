@@ -1,4 +1,5 @@
 #include "processing/rknn_ssd_processor.hpp"
+#include "processing/detection_label.hpp"
 #include "platform/rga_bgr.hpp"
 
 #include <rknn_api.h>
@@ -205,6 +206,7 @@ public:
         auto items = decode(out.tensor(boxesIndex_, anchors * 4),
                             out.tensor(1 - boxesIndex_, anchors * classes), frame.size());
         cv::Mat result = frame.clone();
+        std::vector<cv::Rect> labelAreas;
         for (const auto& item : items)
         {
             const auto& label = labels_[item.id];
@@ -216,8 +218,7 @@ public:
                 text = custom->label.value_or(text);
             }
             cv::rectangle(result, box, color, 2);
-            cv::putText(result, label + cv::format(" %.2f", item.confidence),
-                        {box.x, std::max(18, box.y)}, cv::FONT_HERSHEY_SIMPLEX, .55, text, 2);
+            drawDetectionLabel(result, labelAreas, box, label + cv::format(" %.2f", item.confidence), text);
         }
         return {result, std::move(items)};
     }

@@ -1,4 +1,5 @@
 #include "processing/rknn_yolo_processor.hpp"
+#include "processing/detection_label.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -294,6 +295,7 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> RknnYoloProcessor::process(cv::Mat
     const std::vector<int> kept = nonMaximumSuppression(
         boxes, scores, classIds, params_.nmsThreshold, params_.maxObjects);
     std::vector<BlobMetaData> metadata;
+    std::vector<cv::Rect> labelAreas;
     for (int index : kept)
     {
         const cv::Rect& box = boxes[index];
@@ -322,9 +324,7 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> RknnYoloProcessor::process(cv::Mat
                                        coefficients.data(), box, geometry, color, result);
         }
         cv::rectangle(result, box, boxColor, maskCount > 0 ? 1 : 2);
-        cv::putText(result, label + " " + cv::format("%.2f", scores[index]),
-                    {box.x, std::max(18, box.y)}, cv::FONT_HERSHEY_SIMPLEX,
-                    0.55, labelColor, 2);
+        drawDetectionLabel(result, labelAreas, box, label + " " + cv::format("%.2f", scores[index]), labelColor);
         item.id = classId;
         item.center = {box.x + box.width * 0.5f, box.y + box.height * 0.5f};
         item.area = scores[index];

@@ -1,4 +1,5 @@
 #include "processing/yolo_processor.hpp"
+#include "processing/detection_label.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -158,6 +159,7 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& fr
     cv::dnn::NMSBoxes(boxes, scores, params_.confidenceThreshold,
                       params_.nmsThreshold, kept, 1.0f, params_.maxObjects);
     std::vector<BlobMetaData> metadata;
+    std::vector<cv::Rect> labelAreas;
     for (int index : kept)
     {
         const cv::Rect& box = boxes[index];
@@ -187,8 +189,7 @@ std::pair<cv::Mat, std::vector<BlobMetaData>> YoloProcessor::process(cv::Mat& fr
                                                geometry, color, result);
         }
         cv::rectangle(result, box, boxColor, maskCount > 0 ? 1 : 2);
-        cv::putText(result, text, {box.x, std::max(18, box.y)},
-                    cv::FONT_HERSHEY_SIMPLEX, 0.55, labelColor, 2);
+        drawDetectionLabel(result, labelAreas, box, text, labelColor);
         metadataItem.id = classId;
         metadataItem.center = {box.x + box.width * 0.5f,
                                box.y + box.height * 0.5f};

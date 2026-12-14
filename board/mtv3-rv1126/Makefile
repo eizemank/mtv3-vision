@@ -36,8 +36,8 @@ inc/linux/rkisp2-config.h:
 	mkdir -p inc/linux
 	cp $(SDK)/kernel/include/uapi/linux/rkisp2-config.h $@
 
-mtv3_cam_daemon: mtv3_cam_daemon.c $(if $(NEED_INC),inc/linux/rkisp2-config.h)
-	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
+mtv3_cam_daemon: mtv3_cam_daemon.c camera_controls.h $(if $(NEED_INC),inc/linux/rkisp2-config.h)
+	$(CC) $(CFLAGS) -pthread -o $@ $< $(LDLIBS)
 
 # отладочный MJPEG-сервер (кадры от mainCV --dump по RNDIS)
 httpd: mtv3_httpd

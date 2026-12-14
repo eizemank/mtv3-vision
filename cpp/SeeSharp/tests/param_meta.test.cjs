@@ -123,3 +123,69 @@ reset.onclick();
 assert.equal(+number.value,0);assert.equal(+contrast.children[2].value,1);
 assert.equal(select.value,'natural');
 console.log('camera controls: PASS');
+
+rowContext.platformBoard='mtv3';
+const config=normalizeConfig({general_params:{brightness:18,white_balance_bgr:[1.2,1,1],
+  camera1:{contrast:1.1,sensor:{exposure:'manual',gain:96}}}});
+const g=config.general_params;
+assert.equal(g.camera1.brightness,0);
+assert.equal(g.sensor.exposure,'auto');
+assert.equal(g.camera1.sensor.awb,'auto');
+const dual=fakeElement('div');
+renderCameraControls(dual,g,0);
+renderCameraControls(dual,g.camera1,1);
+const fields=[],parents={};
+function walk(node){
+  for(const c of node.children){
+    if(c.dataset.path){fields.push(c);parents[c.id]=node;}
+    if(c.tagName==='select'&&c.value===undefined)c.value=c.children.find(v=>v.selected).value;
+    walk(c);
+  }
+}
+walk(dual);
+assert.equal(new Set(fields.map(i=>i.dataset.path)).size,fields.length);
+const get=id=>fields.find(c=>c.id===id);
+const auto1=get('general_params-camera1-sensor-awb');
+assert.equal(parents['general_params-camera1-sensor-red'].hidden,true);
+auto1.value='manual';auto1.onchange();
+assert.equal(parents['general_params-camera1-sensor-red'].hidden,false);
+assert.equal(parents['general_params-sensor-red'].hidden,true);
+assert.equal(parents['general_params-camera1-sensor-target'].hidden,true);
+assert.equal(parents['general_params-sensor-exposure_us'].hidden,true);
+get('general_params-camera1-sensor-red').value='375';
+get('camera1-brightness').value='-7';
+rowContext.cfgObj=config;rowContext.document={querySelectorAll:()=>fields};
+const collect=vm.runInContext(main.slice(main.indexOf('function collect(){'),main.indexOf('const drawColorDefaults='))+';collect',rowContext);
+const saved=collect().general_params;
+assert.equal(saved.brightness,18);assert.equal(saved.camera1.brightness,-7);
+assert.equal(saved.sensor.awb,'auto');assert.equal(saved.camera1.sensor.red,375);
+assert.equal(saved.camera1.sensor.gain,96);
+eq(saved.white_balance_bgr,[1.2,1,1]);eq(saved.camera1.white_balance_bgr,[1,1,1]);
+dual.children[1].children.at(-1).onclick();
+assert.equal(collect().general_params.camera1.sensor.exposure,'auto');
+assert.equal(collect().general_params.brightness,18);
+console.log('MTV3 independent camera controls: PASS');
+
+async function checkEqualizer(){
+  const parent=fakeElement('div');
+  rowContext.document.getElementById=get;
+  rowContext.fetch=async(path,options)=>{
+    assert.equal(path,'/equalize-brightness');
+    assert.equal(options.method,'POST');
+    return {ok:true,json:async()=>({camera0:103.5,camera1:103.8,brightness:-9})};
+  };
+  rowContext.renderEqualizer(parent);
+  const [button,status]=parent.children[0].children;
+  await button.onclick();
+  assert.equal(get('camera1-brightness').value,-9);
+  assert.equal(collect().general_params.camera1.brightness,-9);
+  assert.equal(collect().general_params.brightness,18);
+  assert.match(status.textContent,/103\.5.*103\.8/);
+  rowContext.fetch=async()=>({ok:false,json:async()=>({error:'frames'})});
+  await button.onclick();
+  assert.equal(button.disabled,false);
+  assert.equal(get('camera1-brightness').value,-9);
+  assert.doesNotMatch(status.textContent,/103\.5/);
+  console.log('Brightness equalizer: PASS');
+}
+checkEqualizer().catch(error=>{console.error(error);process.exitCode=1;});
